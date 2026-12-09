@@ -476,6 +476,9 @@ def _create_verified_paid_package_order(
         "source": "stripe_verified",
         "status": "paid",
         "stripe_session_id": session_id,
+        "amount_total_cents": _checkout_cents(session.get("amount_total"), "total"),
+        "catalog_amount_cents": purchase["amount_cents"],
+        "currency": purchase["currency"],
         "created_at": datetime.now(UTC),
     }
     manual_mode = manual_fulfillment_mode_enabled()
@@ -960,22 +963,111 @@ def _match_package_code_from_product(
     return "unknown"
 
 
-def _extract_verified_package_purchase_from_session(session: dict[str, Any]) -> dict[str, Any]:
+def _verified_checkout_line_item(session: dict[str, Any]) -> dict[str, Any]:
+    """Require a complete, paid, single-item session retrieved from Stripe."""
     session_status = _normalize(session.get("status")).lower()
     if session_status == "expired":
         raise ValueError("Checkout session has expired.")
-
+    if session_status != "complete":
+        raise ValueError("Checkout session is not complete.")
     if _normalize(session.get("payment_status")).lower() != "paid":
         raise ValueError("Checkout session is not paid.")
 
-    line_items = ((session.get("line_items") or {}).get("data")) or []
-    if not line_items:
-        raise ValueError("Checkout session has no line items.")
-
-    first_item = line_items[0] or {}
+    line_items = session.get("line_items")
+    if not isinstance(line_items, dict) or not isinstance(line_items.get("data"), list):
+        raise ValueError("Checkout session is missing expanded line items.")
+    if len(line_items["data"]) != 1 or line_items.get("has_more", False) is not False:
+        raise ValueError("Checkout session must contain exactly one item with complete line data.")
+    first_item = line_items["data"][0]
+    if not isinstance(first_item, dict):
+        raise ValueError("Checkout session line item is invalid.")
+    quantity = first_item.get("quantity", 1)
+    if type(quantity) is not int or quantity != 1:
+        raise ValueError("Checkout session must contain exactly one item.")
     price_obj = first_item.get("price") or {}
-    if not price_obj:
-        raise ValueError("Checkout session line item is missing price data.")
+    if not isinstance(price_obj, dict) or not isinstance(price_obj.get("product"), dict):
+        raise ValueError("Checkout session is missing expanded product and price data.")
+    for metadata in (session.get("metadata"), price_obj["product"].get("metadata")):
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ValueError("Checkout session metadata is invalid.")
+    return first_item
+
+
+def _checkout_cents(value: Any, field: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Checkout session has an invalid {field} amount.")
+    return value
+
+
+def _validate_checkout_amounts(
+    session: dict[str, Any], line_item: dict[str, Any], expected_cents: int
+) -> None:
+    """Reconcile Stripe's charged amounts without treating tax as a catalog price.
+
+    Call only on a server-retrieved Stripe session: discounts and taxes here are
+    Stripe's applied adjustments, never amounts supplied by the browser.
+    """
+    amount_total = _checkout_cents(session.get("amount_total"), "total")
+    for source in (session, line_item):
+        if "currency" in source and _normalize_currency(source["currency"]) != "usd":
+            raise ValueError("Checkout session currency does not match the approved catalog.")
+
+    amount_fields = ("amount_subtotal", "amount_discount", "amount_tax", "amount_total")
+    if (
+        "amount_subtotal" not in session
+        and "total_details" not in session
+        and not any(field in line_item for field in amount_fields)
+    ):
+        # Older expanded sessions may omit the breakdown. They cannot justify
+        # any adjustment: retain compatibility only at the exact catalog total.
+        if amount_total != expected_cents:
+            raise ValueError("Checkout session amount does not match expected catalog total.")
+        return
+
+    details = session.get("total_details")
+    if not isinstance(details, dict):
+        raise ValueError("Checkout session amount breakdown is missing.")
+    if "quantity" not in line_item:
+        raise ValueError("Checkout session line item quantity is missing.")
+    subtotal = _checkout_cents(session.get("amount_subtotal"), "subtotal")
+    discount = _checkout_cents(details.get("amount_discount"), "discount")
+    tax = _checkout_cents(details.get("amount_tax"), "tax")
+    shipping = _checkout_cents(details.get("amount_shipping"), "shipping")
+    if shipping != 0 or discount > subtotal:
+        raise ValueError("Checkout session has unsupported shipping or discount amounts.")
+    for field, expected in zip(amount_fields, (subtotal, discount, tax, amount_total)):
+        if _checkout_cents(line_item.get(field), field) != expected:
+            raise ValueError("Checkout session totals do not match its line item.")
+
+    tax_behavior = _normalize((line_item.get("price") or {}).get("tax_behavior")).lower()
+    if tax_behavior not in {"", "unspecified", "exclusive", "inclusive"}:
+        raise ValueError("Checkout session has unknown tax behavior.")
+    if subtotal != expected_cents:
+        raise ValueError("Checkout session subtotal does not match the approved catalog.")
+
+    # Stripe can include tax in the price (including through an account default).
+    # Reconcile its line total, allowing tax already included in the subtotal;
+    # never add that tax a second time or calculate tax rates locally.
+    permitted_totals = {subtotal - discount + tax}
+    if tax_behavior != "exclusive":
+        permitted_totals.add(subtotal - discount)
+    if amount_total not in permitted_totals:
+        raise ValueError("Checkout session total does not reconcile with tax and discounts.")
+    if tax_behavior == "inclusive" and (amount_total > expected_cents or tax > amount_total):
+        raise ValueError("Checkout session inclusive tax total is invalid.")
+    if not discount:
+        undiscounted_totals = {expected_cents}
+        if tax_behavior != "inclusive":
+            undiscounted_totals.add(expected_cents + tax)
+        if amount_total not in undiscounted_totals:
+            raise ValueError("Checkout session total does not match the approved catalog.")
+
+
+def _extract_verified_package_purchase_from_session(session: dict[str, Any]) -> dict[str, Any]:
+    first_item = _verified_checkout_line_item(session)
+    price_obj = first_item["price"]
+    if session.get("mode", "payment") != "payment" or price_obj.get("recurring"):
+        raise ValueError("Package checkout must be a one-time payment.")
 
     price_id = _normalize(price_obj.get("id"))
     if not price_id:
@@ -1006,7 +1098,7 @@ def _extract_verified_package_purchase_from_session(session: dict[str, Any]) -> 
 
     package = get_package(package_code) or {}
     amount_cents = price_obj.get("unit_amount")
-    if not isinstance(amount_cents, int):
+    if type(amount_cents) is not int:
         raise ValueError("Checkout session line item has unknown price amount.")
 
     currency = _normalize_currency(price_obj.get("currency") or session.get("currency"))
@@ -1019,9 +1111,7 @@ def _extract_verified_package_purchase_from_session(session: dict[str, Any]) -> 
     if currency != "usd" or amount_cents != expected_cents:
         raise ValueError("Checkout session product and price do not match the approved package catalog.")
 
-    amount_total = session.get("amount_total")
-    if isinstance(amount_total, int) and amount_total != expected_cents:
-        raise ValueError("Checkout session amount does not match expected package total.")
+    _validate_checkout_amounts(session, first_item, expected_cents)
 
     billing_plan = "one_time"
     package_name = _normalize(package.get("display_name")) or package_code.replace("_", " ").title()
@@ -1074,13 +1164,12 @@ def _match_addon_code_from_product(
 def _extract_verified_catalog_purchase_from_session(session: dict[str, Any]) -> dict[str, Any]:
     """Verify a base-package or add-on purchase against the server catalog."""
 
+    first_item = _verified_checkout_line_item(session)
     metadata = session.get("metadata") or {}
     context = _extract_checkout_context(session)
     requested_type = _normalize(metadata.get("item_type") or context.get("item_type")).lower()
 
-    line_items = ((session.get("line_items") or {}).get("data")) or []
-    first_item = line_items[0] if line_items else {}
-    price_obj = (first_item or {}).get("price") or {}
+    price_obj = first_item["price"]
     product_obj = price_obj.get("product") or {}
     product_name = _normalize(
         product_obj.get("name")
@@ -1100,15 +1189,6 @@ def _extract_verified_catalog_purchase_from_session(session: dict[str, Any]) -> 
         product_name=product_name,
     )
     if requested_type == "addon" or addon_code:
-        session_status = _normalize(session.get("status")).lower()
-        if session_status == "expired":
-            raise ValueError("Checkout session has expired.")
-        if _normalize(session.get("payment_status")).lower() != "paid":
-            raise ValueError("Checkout session is not paid.")
-        if not line_items or not price_obj or not product_obj:
-            raise ValueError("Checkout session is missing expanded product and price data.")
-        if len(line_items) != 1 or int((first_item or {}).get("quantity") or 1) != 1:
-            raise ValueError("Add-on checkout must contain exactly one item.")
         if not addon_code:
             raise ValueError("Checkout product is not an approved Tomb of Light add-on.")
 
@@ -1116,11 +1196,14 @@ def _extract_verified_catalog_purchase_from_session(session: dict[str, Any]) -> 
         amount_cents = price_obj.get("unit_amount")
         expected_cents = int(round(float(addon.get("price_usd") or 0) * 100))
         currency = _normalize_currency(price_obj.get("currency") or session.get("currency"))
-        if expected_cents <= 0 or currency != "usd" or amount_cents != expected_cents:
+        if (
+            expected_cents <= 0
+            or currency != "usd"
+            or type(amount_cents) is not int
+            or amount_cents != expected_cents
+        ):
             raise ValueError("Checkout product and price do not match the approved add-on catalog.")
-        amount_total = session.get("amount_total")
-        if isinstance(amount_total, int) and amount_total != expected_cents:
-            raise ValueError("Checkout session amount does not match expected add-on total.")
+        _validate_checkout_amounts(session, first_item, expected_cents)
 
         price_id = _normalize(price_obj.get("id"))
         product_id = _normalize(product_obj.get("id"))
@@ -1443,7 +1526,8 @@ def _record_escalated_addon_payment(
         "stripe_payment_link_id": _normalize(session.get("payment_link")) or None,
         "stripe_payment_intent_id": _normalize(session.get("payment_intent")) or None,
         "stripe_subscription_id": _normalize(session.get("subscription")) or None,
-        "amount_total_cents": int(purchase.get("amount_cents") or session.get("amount_total") or 0),
+        "amount_total_cents": _checkout_cents(session.get("amount_total"), "total"),
+        "catalog_amount_cents": purchase["amount_cents"],
         "currency": _normalize(purchase.get("currency") or session.get("currency")) or "usd",
         "payment_verified_at": datetime.now(UTC),
         "payment_verification": {"method": "stripe_webhook", "verified": True},
@@ -1684,7 +1768,8 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
             "source": "stripe_webhook",
             "status": "paid",
             "stripe_session_id": session_id,
-            "amount_total_cents": int(purchase.get("amount_cents") or session.get("amount_total") or 0),
+            "amount_total_cents": _checkout_cents(session.get("amount_total"), "total"),
+            "catalog_amount_cents": purchase["amount_cents"],
             "currency": _normalize(purchase.get("currency") or session.get("currency")) or "usd",
             "purchased_at": (
                 _stripe_purchase_datetime(session.get("created"))
@@ -1785,7 +1870,8 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
         "source": "stripe_webhook",
         "status": "paid",
         "stripe_session_id": session_id,
-        "amount_total_cents": int(purchase.get("amount_cents") or session.get("amount_total") or 0),
+        "amount_total_cents": _checkout_cents(session.get("amount_total"), "total"),
+        "catalog_amount_cents": purchase["amount_cents"],
         "currency": _normalize(purchase.get("currency") or session.get("currency")) or "usd",
         "purchased_at": purchased_at,
         "created_at": recorded_at,

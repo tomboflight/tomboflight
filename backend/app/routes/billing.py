@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -23,6 +23,10 @@ from app.services.billing_service import (
     get_billing_overview,
     set_default_payment_method_for_user,
 )
+from app.services.maintenance_checkout_service import (
+    MaintenanceCheckoutError,
+    create_maintenance_checkout_session,
+)
 
 router = APIRouter(prefix="/billing", tags=["Billing"])
 
@@ -34,6 +38,35 @@ def _require_customer_billing(user: dict[str, Any]) -> None:
 
 class BillingPortalRequest(BaseModel):
     return_url: str | None = Field(default=None, max_length=500)
+
+
+class MaintenanceCheckoutRequest(BaseModel):
+    billing_interval: Literal["monthly", "yearly"]
+
+
+@router.post("/projects/{project_id}/maintenance-checkout")
+def create_maintenance_checkout_route(
+    project_id: str,
+    payload: MaintenanceCheckoutRequest,
+    current_user: dict[str, Any] = Depends(get_current_user),
+):
+    _require_customer_billing(current_user)
+    try:
+        return create_maintenance_checkout_session(
+            user=current_user, project_id=project_id, billing_interval=payload.billing_interval,
+        )
+    except MaintenanceCheckoutError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "maintenance_provider_unavailable",
+                "message": "Maintenance checkout is temporarily unavailable. Please retry shortly or contact support.",
+            },
+        ) from exc
 
 
 @router.get("/config", response_model=BillingConfigResponse)

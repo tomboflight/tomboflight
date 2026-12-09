@@ -4,6 +4,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
+from uuid import uuid4
 
 from bson import ObjectId
 from pymongo.collection import Collection
@@ -205,6 +206,7 @@ def upsert_project_entitlement(
         "active_addons": active_addons or [],
         "maintenance_plan": normalized_plan,
         "maintenance_status": maintenance_status,
+        "maintenance_sync_revision": uuid4().hex,
         "maintenance_scheduled_start_at": maintenance_scheduled_start_at,
         "maintenance_started_at": maintenance_started_at,
         "maintenance_renews_at": maintenance_renews_at,
@@ -354,6 +356,7 @@ def update_project_entitlement_maintenance(
     maintenance_stripe_customer_id: str | None = None,
     maintenance_stripe_status: str | None = None,
     clear_maintenance_started_at: bool = False,
+    expected_maintenance_sync_revision: str | None = None,
 ) -> dict[str, Any] | None:
     collection = _collection()
     candidates = _project_id_candidates(project_id)
@@ -367,7 +370,10 @@ def update_project_entitlement_maintenance(
         return None
 
     now = _utcnow()
-    updates: dict[str, Any] = {"updated_at": now}
+    # Every maintenance write advances the revision, including administrative
+    # updates. Stripe readers capture it before fetching remote state so a
+    # delayed response cannot overwrite a concurrent, newer local update.
+    updates: dict[str, Any] = {"updated_at": now, "maintenance_sync_revision": uuid4().hex}
     unset_fields: dict[str, str] = {}
     if maintenance_plan is not None:
         updates["maintenance_plan"] = maintenance_plan
@@ -401,7 +407,12 @@ def update_project_entitlement_maintenance(
         unset_fields["maintenance_started_at"] = ""
     if unset_fields:
         update_operation["$unset"] = unset_fields
-    collection.update_one({"_id": existing["_id"]}, update_operation)
+    update_query: dict[str, Any] = {"_id": existing["_id"]}
+    if expected_maintenance_sync_revision is not None:
+        update_query["maintenance_sync_revision"] = expected_maintenance_sync_revision or None
+    result = collection.update_one(update_query, update_operation)
+    if expected_maintenance_sync_revision is not None and not result.matched_count:
+        raise RuntimeError("maintenance_subscription_state_conflict")
     saved = cast(
         dict[str, Any] | None,
         collection.find_one({"_id": existing["_id"]}),
