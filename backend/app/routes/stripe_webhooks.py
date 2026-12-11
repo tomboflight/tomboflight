@@ -405,8 +405,8 @@ def _process_verified_event(event: dict[str, Any]) -> Dict[str, Any]:
                 "type": event_type,
             }
         try:
-            if order_result.get("ignored") is True and order_result.get("reason") == "retired_payment":
-                maintenance_result = {"updated": False, "reason": "retired_payment"}
+            if order_result.get("reason") in {"retired_payment", "historical_checkout_owner_unavailable"}:
+                maintenance_result = {"updated": False, "reason": order_result["reason"]}
             else:
                 maintenance_result = sync_maintenance_checkout_event(event)
         except Exception:
