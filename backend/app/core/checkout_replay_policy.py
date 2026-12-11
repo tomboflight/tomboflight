@@ -13,6 +13,10 @@ _CONFIG_NAME = "STRIPE_RETIRED_PAYMENT_IDS_SHA256"
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
+class RetiredPaymentError(ValueError):
+    """An intentionally retired payment is not eligible for fulfillment."""
+
+
 def parse_retired_payment_digests(raw: str) -> frozenset[str]:
     """Reject malformed configuration rather than silently allowing a replay."""
     if not isinstance(raw, str):
@@ -48,9 +52,9 @@ def checkout_is_retired(payload: dict[str, Any]) -> bool:
 
 def require_checkout_not_retired(value: Any) -> None:
     if is_retired_payment_id(value):
-        raise ValueError("This historical checkout is no longer eligible for fulfillment.")
+        raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
 
 
 def require_checkout_payload_not_retired(payload: dict[str, Any]) -> None:
     if checkout_is_retired(payload):
-        raise ValueError("This historical checkout is no longer eligible for fulfillment.")
+        raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
