@@ -155,6 +155,8 @@ def _require_open_order(order_id: str) -> dict[str, Any]:
     order = _orders().find_one({"_id": oid})
     if not order:
         raise ValueError("Order not found.")
+    if order_service._order_payment_retired(order):
+        raise ValueError("This historical checkout is no longer eligible for fulfillment.")
     if _normalize(order.get("status")).lower() not in PAID_ORDER_STATUSES:
         raise ValueError("Order is not a verified paid order.")
     if _normalize(order.get("source")).lower() not in AUTHORITATIVE_ORDER_SOURCES:
