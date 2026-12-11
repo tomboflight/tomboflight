@@ -40,6 +40,10 @@ def is_retired_payment_id(value: Any) -> bool:
         value = value.get("id")
     if not isinstance(value, str) or not value.strip():
         return False
+    if settings.is_production_environment and not digests:
+        # Keep authentication and non-payment operations available, but never
+        # silently accept a payment identity when production lost its registry.
+        raise RuntimeError(f"{_CONFIG_NAME} must be configured before production payment fulfillment.")
     digest = hashlib.sha256(value.strip().encode("utf-8")).hexdigest()
     return digest in digests
 
