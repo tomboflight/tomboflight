@@ -70,7 +70,8 @@ class CheckoutReplayPolicyTests(unittest.TestCase):
             ("checkout.session.async_payment_failed", RETIRED_SESSION),
             ("payment_intent.succeeded", RETIRED_INTENT),
         ]:
-            with self.subTest(kind=kind), (
+            with (
+                self.subTest(kind=kind),
                 patch.object(stripe_webhooks, "get_database") as db,
                 patch.object(stripe_webhooks, "upsert_order_from_stripe_event") as order,
                 patch.object(stripe_webhooks, "sync_maintenance_checkout_event") as maintenance,
