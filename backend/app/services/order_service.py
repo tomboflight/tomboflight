@@ -11,6 +11,13 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from app.config import settings
+from app.core.checkout_replay_policy import (
+    RetiredPaymentError,
+    checkout_is_retired,
+    is_retired_payment_id,
+    require_checkout_not_retired,
+    require_checkout_payload_not_retired,
+)
 from app.core.package_catalog import get_addon, get_addon_catalog, get_package, normalize_addon_code
 from app.core.package_mapping import normalize_package_code as normalize_mapped_package_code
 from app.database import get_database
@@ -191,19 +198,43 @@ def _find_matching_approved_project(
     return None
 
 
+def _checkout_identity_eligible(user: dict[str, Any] | None) -> bool:
+    if not user:
+        return False
+    if _normalize_status(user.get("account_type")) == "deleted_tombstone":
+        return False
+    # Missing status exists on legacy user documents. Explicit inactive states
+    # cannot acquire or regain entitlements through payment reconciliation.
+    return _normalize_status(user.get("status")) in {
+        "", "active", "pending_activation", "checkout_pending_activation",
+    }
+
+
+def _order_payment_retired(order_doc: dict[str, Any]) -> bool:
+    return is_retired_payment_id(order_doc.get("stripe_session_id")) or (
+        is_retired_payment_id(order_doc.get("stripe_payment_intent_id"))
+    )
+
+
 def _user_for_order(order_doc: dict[str, Any]) -> dict[str, Any] | None:
+    if _order_payment_retired(order_doc):
+        return None
     users = _get_users_collection()
-    user_id = _coerce_object_id(order_doc.get("user_id"))
-    if user_id:
-        user = users.find_one({"_id": user_id})
-        if user:
-            return user
+    raw_user_id = order_doc.get("user_id")
+    if raw_user_id is not None and str(raw_user_id).strip():
+        user_id = _coerce_object_id(raw_user_id)
+        user = users.find_one({"_id": user_id}) if user_id else None
+        # An explicit historical owner is authoritative. Never rebind a missing
+        # or closed owner to a newly registered account with the same email.
+        return user if _checkout_identity_eligible(user) else None
 
     email = _normalize_email(order_doc.get("email"))
     if not email:
         return None
-
-    return _get_user_by_email(email) or create_pending_checkout_user(email)
+    user = _get_user_by_email(email)
+    # Legacy email-only orders may be reviewed against an existing identity;
+    # a repair scan is not authority to create an authentication account.
+    return user if _checkout_identity_eligible(user) else None
 
 
 def _find_existing_project_for_paid_order(
@@ -301,6 +332,11 @@ def _attach_project_to_paid_package_order(
 ) -> dict[str, Any]:
     if _normalize_status(order_doc.get("item_type") or "package") != "package":
         return order_doc
+    require_checkout_not_retired(stripe_session_id)
+    if _order_payment_retired(order_doc):
+        raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
+    if not _checkout_identity_eligible(user):
+        raise ValueError("Order owner is not eligible for package fulfillment.")
 
     purchased_at = order_doc.get("purchased_at") or order_doc.get("created_at")
     project = None
@@ -435,6 +471,7 @@ def _create_verified_paid_package_order(
     session_id: str,
     requested_package_code: str = "",
 ) -> dict[str, Any]:
+    require_checkout_not_retired(session_id)
     orders = _get_orders_collection()
     existing = _find_order_by_session_id_for_customer(
         orders=orders,
@@ -442,9 +479,12 @@ def _create_verified_paid_package_order(
         user=user,
     )
     if existing:
+        if _order_payment_retired(existing):
+            raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
         return _serialize_order(existing)
 
     session = _retrieve_checkout_session(session_id)
+    require_checkout_payload_not_retired(session)
     _ensure_session_belongs_to_user(user=user, session=session)
     purchase = _extract_verified_package_purchase_from_session(session)
     package_code = purchase["package_code"]
@@ -483,7 +523,19 @@ def _create_verified_paid_package_order(
         order_doc["fulfillment_status"] = FULFILLMENT_PENDING
     _set_if_present(order_doc, "stripe_payment_link_id", purchase.get("stripe_payment_link_id"))
     _set_if_present(order_doc, "stripe_payment_intent_id", _normalize(session.get("payment_intent")) or None)
-    result = orders.insert_one(order_doc)
+    try:
+        result = orders.insert_one(order_doc)
+    except DuplicateKeyError:
+        # A verified webhook or a second authenticated request may have won
+        # the unique session-id race. Never provision twice or rebind ownership.
+        raced = _find_order_by_session_id_for_customer(
+            orders=orders, session_id=session_id, user=user
+        )
+        if raced is None:
+            raise
+        if _order_payment_retired(raced):
+            raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
+        return _serialize_order(raced)
     order_doc["_id"] = result.inserted_id
 
     if manual_mode:
@@ -581,6 +633,12 @@ def repair_paid_package_order_access(limit: int = 500) -> dict[str, Any]:
     for order_doc in cursor:
         stats["scanned"] += 1
         order_id = order_doc["_id"]
+        if _order_payment_retired(order_doc):
+            stats["skipped"] += 1
+            stats["problems"].append(
+                {"order_id": str(order_id), "reason": "retired_payment"}
+            )
+            continue
         stripe_session_id = _normalize(order_doc.get("stripe_session_id"))
         if (
             not _is_authoritative_order_source(order_doc.get("source"))
@@ -812,15 +870,17 @@ def _event_object(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _retrieve_checkout_session(session_id: str) -> dict[str, Any]:
+    require_checkout_not_retired(session_id)
     session = stripe.checkout.Session.retrieve(
         session_id,
         expand=["line_items.data.price.product"],
     )
 
-    if hasattr(session, "to_dict_recursive"):
-        return session.to_dict_recursive()
-
-    return dict(session)
+    payload = (
+        session.to_dict_recursive() if hasattr(session, "to_dict_recursive") else dict(session)
+    )
+    require_checkout_payload_not_retired(payload)
+    return payload
 
 
 def _extract_email_from_session(session: dict[str, Any]) -> Optional[str]:
@@ -1486,9 +1546,13 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
     session_id = data.get("id")
     if not session_id:
         return {"order_id": None, "reason": "no_session_id", "type": event_type}
+    if checkout_is_retired(data):
+        return {"order_id": None, "ignored": True, "reason": "retired_payment", "type": event_type}
 
     try:
         session = _retrieve_checkout_session(session_id)
+    except RetiredPaymentError:
+        return {"order_id": None, "ignored": True, "reason": "retired_payment", "type": event_type}
     except Exception as e:
         return {
             "order_id": None,
@@ -1497,6 +1561,9 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
             "session_id": session_id,
             "error": str(e),
         }
+
+    if checkout_is_retired(session):
+        return {"order_id": None, "ignored": True, "reason": "retired_payment", "type": event_type}
 
     try:
         purchase = _extract_verified_catalog_purchase_from_session(session)
@@ -1518,11 +1585,29 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
             "session_id": session_id,
         }
 
-    user = _get_user_by_email(email) or create_pending_checkout_user(
-        email,
-        full_name=_extract_customer_name_from_session(session),
-    )
-    if not user:
+    orders = _get_orders_collection()
+    existing_session_order = orders.find_one({"stripe_session_id": session_id})
+    user = _get_user_by_email(email)
+    if existing_session_order:
+        existing_user_id = _normalize(str(existing_session_order.get("user_id") or ""))
+        incoming_user_id = _normalize(str((user or {}).get("_id") or (user or {}).get("id") or ""))
+        existing_email = _normalize_email(existing_session_order.get("email"))
+        if (
+            not _checkout_identity_eligible(user)
+            or (existing_user_id and existing_user_id != incoming_user_id)
+            or (existing_email and existing_email != email)
+        ):
+            return {
+                "order_id": None,
+                "reason": "historical_checkout_owner_unavailable",
+                "type": event_type,
+            }
+    elif user is None:
+        user = create_pending_checkout_user(
+            email,
+            full_name=_extract_customer_name_from_session(session),
+        )
+    if not _checkout_identity_eligible(user):
         return {
             "order_id": None,
             "reason": "no_matching_user",
@@ -1545,8 +1630,6 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
 
     item_type = purchase["item_type"]
     addon_code = normalize_addon_code(purchase.get("addon_code"))
-    orders = _get_orders_collection()
-    existing_session_order = orders.find_one({"stripe_session_id": session_id})
     if item_type == "addon" and existing_session_order:
         existing_user_id = _normalize(str(existing_session_order.get("user_id") or ""))
         incoming_user_id = _normalize(
@@ -1832,7 +1915,9 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
     try:
         result = orders.insert_one(order_doc)
     except DuplicateKeyError:
-        raced = orders.find_one({"stripe_session_id": session_id})
+        raced = _find_order_by_session_id_for_customer(
+            orders=orders, session_id=session_id, user=user
+        )
         if raced is not None:
             return {
                 "order_id": str(raced["_id"]),
