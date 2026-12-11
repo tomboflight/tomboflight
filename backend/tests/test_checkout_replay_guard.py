@@ -63,6 +63,17 @@ class CheckoutReplayPolicyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 policy.require_checkout_not_retired(FRESH_SESSION)
 
+    def test_missing_production_registry_blocks_payment_but_not_empty_identifier(self):
+        with (
+            patch.object(settings, "environment", "production"),
+            patch.object(settings, "stripe_retired_payment_ids_sha256", ""),
+        ):
+            self.assertFalse(policy.is_retired_payment_id(None))
+            with self.assertRaises(RuntimeError):
+                policy.require_checkout_not_retired(FRESH_SESSION)
+        with patch.object(settings, "environment", "production"):
+            self.assertFalse(policy.is_retired_payment_id(FRESH_SESSION))
+
     def test_retired_webhook_never_claims_or_writes_event(self):
         for kind, identifier in [
             ("checkout.session.completed", RETIRED_SESSION),
