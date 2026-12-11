@@ -18,6 +18,7 @@ from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
+from app.core.checkout_replay_policy import checkout_is_retired, is_retired_payment_id
 from app.database import get_database
 from app.services.billing_service import sync_billing_customer_updated_event
 from app.services.maintenance_subscription_service import (
@@ -293,6 +294,7 @@ def _downstream_failures(
         checkout_persisted = bool(
             order_result.get("order_id")
             or order_result.get("duplicate")
+            or (order_result.get("ignored") is True and order_result.get("reason") == "retired_payment")
             or maintenance_result.get("updated")
         )
         if not checkout_persisted:
@@ -339,9 +341,6 @@ def _duplicate_response(event_type: str) -> Dict[str, Any]:
 def _process_verified_event(event: dict[str, Any]) -> Dict[str, Any]:
     """Run blocking persistence and business logic outside the async event loop."""
 
-    db = get_database()
-    events_col = db["stripe_events"]
-
     event_id = str(event.get("id") or "").strip()
     event_type = str(event.get("type") or "unknown").strip() or "unknown"
     if not event_id:
@@ -349,6 +348,30 @@ def _process_verified_event(event: dict[str, Any]) -> Dict[str, Any]:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Stripe event is missing an event id",
         )
+
+    # This function is called only after signature verification. Retirement
+    # survives deletion of the event/order records and applies before either
+    # the order or maintenance handler can run. Acknowledge without recreating
+    # customer-associated event data. Do not suppress financial adjustment
+    # events such as refunds or disputes using this fulfillment-only policy.
+    payload = ((event.get("data") or {}).get("object") or {})
+    if isinstance(payload, dict):
+        retired = (
+            event_type in {
+                "checkout.session.completed",
+                "checkout.session.async_payment_succeeded",
+                "checkout.session.async_payment_failed",
+            } and checkout_is_retired(payload)
+        ) or (
+            event_type == "payment_intent.succeeded"
+            and is_retired_payment_id(payload.get("id"))
+        )
+        if retired:
+            logger.info("Retired Stripe fulfillment event acknowledged without mutation")
+            return {"received": True, "ignored": True, "reason": "retired_payment", "type": event_type}
+
+    db = get_database()
+    events_col = db["stripe_events"]
 
     now = datetime.now(timezone.utc)
     claim_state, claim_token = _claim_event_processing(
@@ -382,7 +405,10 @@ def _process_verified_event(event: dict[str, Any]) -> Dict[str, Any]:
                 "type": event_type,
             }
         try:
-            maintenance_result = sync_maintenance_checkout_event(event)
+            if order_result.get("ignored") is True and order_result.get("reason") == "retired_payment":
+                maintenance_result = {"updated": False, "reason": "retired_payment"}
+            else:
+                maintenance_result = sync_maintenance_checkout_event(event)
         except Exception:
             logger.error("Stripe checkout maintenance sync failed", exc_info=True)
             maintenance_result = {
