@@ -12,6 +12,7 @@ from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from app.config import settings
 from app.core.checkout_replay_policy import (
+    RetiredPaymentError,
     checkout_is_retired,
     is_retired_payment_id,
     require_checkout_not_retired,
@@ -473,6 +474,8 @@ def _create_verified_paid_package_order(
         user=user,
     )
     if existing:
+        if _order_payment_retired(existing):
+            raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
         return _serialize_order(existing)
 
     session = _retrieve_checkout_session(session_id)
@@ -515,7 +518,19 @@ def _create_verified_paid_package_order(
         order_doc["fulfillment_status"] = FULFILLMENT_PENDING
     _set_if_present(order_doc, "stripe_payment_link_id", purchase.get("stripe_payment_link_id"))
     _set_if_present(order_doc, "stripe_payment_intent_id", _normalize(session.get("payment_intent")) or None)
-    result = orders.insert_one(order_doc)
+    try:
+        result = orders.insert_one(order_doc)
+    except DuplicateKeyError:
+        # A verified webhook or a second authenticated request may have won
+        # the unique session-id race. Never provision twice or rebind ownership.
+        raced = _find_order_by_session_id_for_customer(
+            orders=orders, session_id=session_id, user=user
+        )
+        if raced is None:
+            raise
+        if _order_payment_retired(raced):
+            raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
+        return _serialize_order(raced)
     order_doc["_id"] = result.inserted_id
 
     if manual_mode:
@@ -1531,6 +1546,8 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
 
     try:
         session = _retrieve_checkout_session(session_id)
+    except RetiredPaymentError:
+        return {"order_id": None, "ignored": True, "reason": "retired_payment", "type": event_type}
     except Exception as e:
         return {
             "order_id": None,
@@ -1893,7 +1910,9 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
     try:
         result = orders.insert_one(order_doc)
     except DuplicateKeyError:
-        raced = orders.find_one({"stripe_session_id": session_id})
+        raced = _find_order_by_session_id_for_customer(
+            orders=orders, session_id=session_id, user=user
+        )
         if raced is not None:
             return {
                 "order_id": str(raced["_id"]),
