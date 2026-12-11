@@ -332,6 +332,11 @@ def _attach_project_to_paid_package_order(
 ) -> dict[str, Any]:
     if _normalize_status(order_doc.get("item_type") or "package") != "package":
         return order_doc
+    require_checkout_not_retired(stripe_session_id)
+    if _order_payment_retired(order_doc):
+        raise RetiredPaymentError("This historical checkout is no longer eligible for fulfillment.")
+    if not _checkout_identity_eligible(user):
+        raise ValueError("Order owner is not eligible for package fulfillment.")
 
     purchased_at = order_doc.get("purchased_at") or order_doc.get("created_at")
     project = None
