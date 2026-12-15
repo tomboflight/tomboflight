@@ -7,6 +7,7 @@ from urllib.parse import parse_qsl
 import stripe
 from bson import ObjectId
 
+from app.core.checkout_replay_policy import checkout_is_retired
 from app.core.package_catalog import normalize_package_code
 from app.database import get_database
 from app.services.maintenance_checkout_service import maintenance_price_matches
@@ -244,6 +245,8 @@ def sync_maintenance_checkout_event(event: dict[str, Any]) -> dict[str, Any]:
     payload = ((event.get("data") or {}).get("object") or {}) if isinstance(event, dict) else {}
     if not isinstance(payload, dict):
         return {"updated": False, "reason": "invalid_payload"}
+    if checkout_is_retired(payload):
+        return {"updated": False, "reason": "retired_payment"}
 
     mode = _normalize(payload.get("mode")).lower()
     if mode != "subscription":

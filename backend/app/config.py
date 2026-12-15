@@ -174,6 +174,10 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("STRIPE_WEBHOOK_SECRET"),
     )
+    stripe_retired_payment_ids_sha256: str = Field(
+        default="",
+        validation_alias=AliasChoices("STRIPE_RETIRED_PAYMENT_IDS_SHA256"),
+    )
     stripe_billing_portal_configuration_id: str = Field(
         default="",
         validation_alias=AliasChoices("STRIPE_BILLING_PORTAL_CONFIGURATION_ID"),
@@ -641,7 +645,12 @@ def validate_runtime_environment_on_startup(
     otherwise production-only controls could silently be bypassed.
     """
 
+    from app.core.checkout_replay_policy import parse_retired_payment_digests
+
     configured = runtime_settings or settings
+    parse_retired_payment_digests(
+        getattr(configured, "stripe_retired_payment_ids_sha256", "")
+    )
     runtime_environ = environ if environ is not None else os.environ
     normalized_environ = {
         str(key).upper(): str(value or "").strip()
