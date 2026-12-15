@@ -226,7 +226,7 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
         self.assertTrue(payload["entitlements"]["can_manage_link_keys"])
         self.assertEqual(payload["entitlements"]["max_members"], 30)
         self.assertEqual(payload["entitlements"]["max_uploads"], 100)
-        self.assertEqual(payload["entitlements"]["max_storage_gb"], 25)
+        self.assertEqual(payload["entitlements"]["max_storage_gb"], 50)
         self.assertEqual(payload["entitlements"]["max_zoom_layers"], 5)
         self.assertEqual(payload["membership"]["member_role"], "billing_owner")
         self.assertEqual(payload["membership"]["access_via"], "owner_fallback_or_project_member")

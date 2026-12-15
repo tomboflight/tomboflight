@@ -174,6 +174,8 @@ def resolve_project_entitlements(
 def can_purchase_addon(package_code: str, addon_code: str) -> bool:
     package = get_package_or_raise(package_code)
     addon = get_addon_or_raise(addon_code)
+    if addon.get("status") == "retired":
+        return False
     return _addon_is_compatible(package, addon, addon_code)
 
 

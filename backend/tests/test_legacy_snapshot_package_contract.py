@@ -9,6 +9,15 @@ from app.routes import family_graph, workspace_access
 from app.services.entitlement_service import can_purchase_addon, resolve_project_entitlements
 
 
+HOUSEHOLD_STORAGE_OPTIONS = (
+    "extra_storage_10gb_monthly", "extra_storage_10gb_yearly",
+    "vault_expansion_25gb_monthly", "vault_expansion_25gb_yearly",
+)
+LARGE_STORAGE_OPTIONS = (
+    *HOUSEHOLD_STORAGE_OPTIONS, "vault_expansion_50gb_monthly", "vault_expansion_50gb_yearly",
+)
+
+
 class LegacySnapshotPackageContractTests(unittest.TestCase):
     def test_legacy_snapshot_contract_fields(self):
         package = get_package("legacy_snapshot")
@@ -102,7 +111,7 @@ class DigitalLegacyPortraitPackageContractTests(unittest.TestCase):
         self.assertEqual(package.get("maintenance_annual_usd"), 390)
         self.assertEqual(package.get("maintenance_lifetime_usd"), 0)
         self.assertEqual(package.get("max_uploads"), 10)
-        self.assertEqual(package.get("max_storage_gb"), 1)
+        self.assertEqual(package.get("max_storage_gb"), 5)
         self.assertEqual(package.get("max_members"), 1)
         self.assertTrue(bool(package.get("can_use_viewer")))
         self.assertTrue(bool(package.get("can_upload_portraits")))
@@ -142,7 +151,7 @@ class HouseholdFoundationPackageContractTests(unittest.TestCase):
         self.assertEqual(package.get("max_members"), 6)
         self.assertEqual(package.get("max_uploads"), 20)
         self.assertEqual(package.get("max_zoom_layers"), 2)
-        self.assertEqual(package.get("max_storage_gb"), 3)
+        self.assertEqual(package.get("max_storage_gb"), 10)
         self.assertTrue(bool(package.get("can_build_household")))
         self.assertTrue(bool(package.get("can_open_family_intake")))
         self.assertTrue(bool(package.get("can_build_family_tree")))
@@ -159,7 +168,7 @@ class HouseholdFoundationPackageContractTests(unittest.TestCase):
         self.assertFalse(bool(package.get("maintenance_starts_on_delivery")))
         self.assertCountEqual(
             list(package.get("allowed_addons") or []),
-            ["rush_delivery", "on_site_photo_scanning", *NFT_ADDON_CODES],
+            ["rush_delivery", "on_site_photo_scanning", *HOUSEHOLD_STORAGE_OPTIONS, *NFT_ADDON_CODES],
         )
 
     def test_household_foundation_maintenance_default_is_monthly(self):
@@ -181,7 +190,7 @@ class HeirloomLegacyTreePackageContractTests(unittest.TestCase):
         self.assertEqual(package.get("max_members"), 15)
         self.assertEqual(package.get("max_uploads"), 50)
         self.assertEqual(package.get("max_zoom_layers"), 4)
-        self.assertEqual(package.get("max_storage_gb"), 10)
+        self.assertEqual(package.get("max_storage_gb"), 25)
         self.assertTrue(bool(package.get("can_build_household")))
         self.assertTrue(bool(package.get("can_open_family_intake")))
         self.assertTrue(bool(package.get("can_build_family_tree")))
@@ -200,7 +209,7 @@ class HeirloomLegacyTreePackageContractTests(unittest.TestCase):
         self.assertFalse(bool(package.get("maintenance_starts_on_delivery")))
         self.assertCountEqual(
             list(package.get("allowed_addons") or []),
-            ["rush_delivery", "on_site_photo_scanning", *NFT_ADDON_CODES],
+            ["rush_delivery", "on_site_photo_scanning", *HOUSEHOLD_STORAGE_OPTIONS, *NFT_ADDON_CODES],
         )
 
     def test_heirloom_legacy_tree_maintenance_default_is_monthly(self):
@@ -222,7 +231,7 @@ class LegacyPlusPackageContractTests(unittest.TestCase):
         self.assertEqual(package.get("max_members"), 30)
         self.assertEqual(package.get("max_uploads"), 100)
         self.assertEqual(package.get("max_zoom_layers"), 5)
-        self.assertEqual(package.get("max_storage_gb"), 25)
+        self.assertEqual(package.get("max_storage_gb"), 50)
         self.assertTrue(bool(package.get("can_build_household")))
         self.assertTrue(bool(package.get("can_open_family_intake")))
         self.assertTrue(bool(package.get("can_build_family_tree")))
@@ -242,7 +251,7 @@ class LegacyPlusPackageContractTests(unittest.TestCase):
         self.assertFalse(bool(package.get("maintenance_starts_on_delivery")))
         self.assertCountEqual(
             list(package.get("allowed_addons") or []),
-            ["rush_delivery", "on_site_photo_scanning", "additional_narration_minute", *NFT_ADDON_CODES],
+            ["rush_delivery", "on_site_photo_scanning", "additional_narration_minute", *LARGE_STORAGE_OPTIONS, *NFT_ADDON_CODES],
         )
 
     def test_legacy_plus_maintenance_default_is_monthly(self):
@@ -264,7 +273,7 @@ class FamilyEstateConciergePackageContractTests(unittest.TestCase):
         self.assertEqual(package.get("max_households"), 3)
         self.assertEqual(package.get("max_family_branches"), 3)
         self.assertEqual(package.get("max_uploads"), 250)
-        self.assertEqual(package.get("max_storage_gb"), 50)
+        self.assertEqual(package.get("max_storage_gb"), 100)
         self.assertTrue(bool(package.get("can_build_household")))
         self.assertTrue(bool(package.get("can_build_family_tree")))
         self.assertTrue(bool(package.get("can_link_households")))
@@ -297,14 +306,13 @@ class FamilyEstateConciergePackageContractTests(unittest.TestCase):
             [
                 "extra_mapped_person",
                 "extra_zoom_layer",
-                "extra_storage",
                 "rush_delivery",
                 "on_site_photo_scanning",
                 "additional_narration_minute",
                 "white_glove_archive_support",
                 "extra_linked_household",
                 "extra_branch",
-                *NFT_ADDON_CODES,
+                *LARGE_STORAGE_OPTIONS, *NFT_ADDON_CODES,
             ],
         )
 
@@ -371,11 +379,10 @@ class CommandStructureNetworkPackageContractTests(unittest.TestCase):
             [
                 "extra_org_level",
                 "extra_admin_seat",
-                "extra_storage",
                 "rush_delivery",
                 "command_report_addon",
                 "extra_org_node",
-                *NFT_ADDON_CODES,
+                *LARGE_STORAGE_OPTIONS, *NFT_ADDON_CODES,
             ],
         )
         self.assertNotIn("family_estate_concierge", list(package.get("upgrade_targets") or []))
@@ -402,7 +409,7 @@ class EntitlementAddonBoundaryTests(unittest.TestCase):
         )
         self.assertEqual(resolved.get("max_members"), 15)
         self.assertEqual(resolved.get("max_zoom_layers"), 4)
-        self.assertEqual(resolved.get("max_storage_gb"), 10)
+        self.assertEqual(resolved.get("max_storage_gb"), 25)
         self.assertEqual(list(resolved.get("active_addons") or []), ["rush_delivery"])
 
     def test_heirloom_cannot_purchase_extra_storage_addon(self):
@@ -422,7 +429,7 @@ class EntitlementAddonBoundaryTests(unittest.TestCase):
         )
         self.assertEqual(resolved.get("max_members"), 30)
         self.assertEqual(resolved.get("max_zoom_layers"), 5)
-        self.assertEqual(resolved.get("max_storage_gb"), 25)
+        self.assertEqual(resolved.get("max_storage_gb"), 50)
         self.assertEqual(resolved.get("max_households"), 1)
         self.assertFalse(bool(resolved.get("can_link_households")))
         self.assertEqual(

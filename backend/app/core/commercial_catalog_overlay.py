@@ -5,6 +5,12 @@ from types import ModuleType
 from typing import Any
 
 
+# Monthly and annual variants share one package policy per capacity.
+_STORAGE_50 = ("legacy_plus", "family_estate_concierge", "command_structure_network")
+_STORAGE_25 = ("household_foundation", "heirloom_legacy_tree", *_STORAGE_50)
+_STORAGE_10 = ("legacy_snapshot", "legacy_portrait_intro", "digital_legacy_portrait", *_STORAGE_25)
+
+
 # Commercial SKU truth mirrors the currently published Tomb of Light checkout
 # catalog. Stripe links remain in config.js; this server-side map supplies the
 # exact product name/amount used to verify a paid Checkout Session and the
@@ -26,6 +32,7 @@ COMMERCIAL_ADDON_SKUS: dict[str, dict[str, Any]] = {
         "price_usd": 15,
         "billing_type": "monthly",
         "allowed_lanes": ["portrait", "household", "network", "organization"],
+        "allowed_packages": list(_STORAGE_10),
         "entitlement_code": "extra_storage",
         "entitlement_effects": {"max_storage_gb_delta": 10},
         "status": "active",
@@ -36,6 +43,7 @@ COMMERCIAL_ADDON_SKUS: dict[str, dict[str, Any]] = {
         "price_usd": 150,
         "billing_type": "yearly",
         "allowed_lanes": ["portrait", "household", "network", "organization"],
+        "allowed_packages": list(_STORAGE_10),
         "entitlement_code": "extra_storage",
         "entitlement_effects": {"max_storage_gb_delta": 10},
         "status": "active",
@@ -45,7 +53,8 @@ COMMERCIAL_ADDON_SKUS: dict[str, dict[str, Any]] = {
         "display_name": "Vault Expansion +25GB Monthly",
         "price_usd": 29,
         "billing_type": "monthly",
-        "allowed_lanes": ["portrait", "household", "network"],
+        "allowed_lanes": ["household", "network", "organization"],
+        "allowed_packages": list(_STORAGE_25),
         "entitlement_code": "extra_storage",
         "entitlement_effects": {"max_storage_gb_delta": 25},
         "status": "active",
@@ -55,7 +64,8 @@ COMMERCIAL_ADDON_SKUS: dict[str, dict[str, Any]] = {
         "display_name": "Vault Expansion +25GB Annual",
         "price_usd": 290,
         "billing_type": "yearly",
-        "allowed_lanes": ["portrait", "household", "network"],
+        "allowed_lanes": ["household", "network", "organization"],
+        "allowed_packages": list(_STORAGE_25),
         "entitlement_code": "extra_storage",
         "entitlement_effects": {"max_storage_gb_delta": 25},
         "status": "active",
@@ -65,7 +75,8 @@ COMMERCIAL_ADDON_SKUS: dict[str, dict[str, Any]] = {
         "display_name": "Vault Expansion +50GB Monthly",
         "price_usd": 59,
         "billing_type": "monthly",
-        "allowed_lanes": ["portrait", "household", "network"],
+        "allowed_lanes": ["household", "network", "organization"],
+        "allowed_packages": list(_STORAGE_50),
         "entitlement_code": "extra_storage",
         "entitlement_effects": {"max_storage_gb_delta": 50},
         "status": "active",
@@ -75,7 +86,8 @@ COMMERCIAL_ADDON_SKUS: dict[str, dict[str, Any]] = {
         "display_name": "Vault Expansion +50GB Annual",
         "price_usd": 590,
         "billing_type": "yearly",
-        "allowed_lanes": ["portrait", "household", "network"],
+        "allowed_lanes": ["household", "network", "organization"],
+        "allowed_packages": list(_STORAGE_50),
         "entitlement_code": "extra_storage",
         "entitlement_effects": {"max_storage_gb_delta": 50},
         "status": "active",
@@ -373,6 +385,12 @@ def apply_commercial_catalog_overlay(package_catalog: ModuleType) -> None:
         package_catalog.ADDON_CATALOG[sku] = deepcopy(definition)
         for alias in _alias_forms(sku):
             package_catalog.ADDON_CODE_ALIASES[alias] = sku
+
+        if "max_storage_gb_delta" in (definition.get("entitlement_effects") or {}):
+            for code in definition.get("allowed_packages", []):
+                allowed = package_catalog.PACKAGE_CATALOG[code]["allowed_addons"]
+                if sku not in allowed:
+                    allowed.append(sku)
 
     for package_code, additions in PACKAGE_ALLOWED_ADDON_ADDITIONS.items():
         package = package_catalog.PACKAGE_CATALOG.get(package_code)
