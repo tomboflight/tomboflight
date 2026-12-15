@@ -287,7 +287,7 @@ def _downstream_failures(
     billing_customer_result: dict[str, Any] | None = None,
 ) -> list[str]:
     failures: list[str] = []
-    if event_type == "checkout.session.completed":
+    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
         # A checkout may represent either a package purchase or a maintenance
         # subscription. The event is complete when the relevant handler wins;
         # an expected rejection by the non-relevant handler is not a failure.
@@ -394,7 +394,7 @@ def _process_verified_event(event: dict[str, Any]) -> Dict[str, Any]:
     maintenance_result: Dict[str, Any] = {"updated": False}
     billing_customer_result: Dict[str, Any] = {"updated": False}
 
-    if event_type == "checkout.session.completed":
+    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
         try:
             order_result = upsert_order_from_stripe_event(event)
         except Exception:
@@ -407,9 +407,16 @@ def _process_verified_event(event: dict[str, Any]) -> Dict[str, Any]:
         try:
             if order_result.get("reason") in {"retired_payment", "historical_checkout_owner_unavailable"}:
                 maintenance_result = {"updated": False, "reason": order_result["reason"]}
+            elif (payload.get("metadata") or {}).get("checkout_version") == "card-v1":
+                from app.services.guided_checkout_service import complete_checkout
+                maintenance_result = complete_checkout(payload, order_result)
             else:
                 maintenance_result = sync_maintenance_checkout_event(event)
         except Exception:
+            if (payload.get("metadata") or {}).get("checkout_version") == "card-v1":
+                # An order alone does not complete a combined checkout. Preserve the
+                # recorded order for idempotent retry without acknowledging delivery.
+                order_result = {"order_id": None, "error": "guided_checkout_binding_pending"}
             logger.error("Stripe checkout maintenance sync failed", exc_info=True)
             maintenance_result = {
                 "updated": False,

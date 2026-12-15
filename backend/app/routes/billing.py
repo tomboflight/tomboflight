@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 from typing import Any, Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel, EmailStr, Field, StrictBool, StrictInt
 
-from app.dependencies.auth import get_current_user, is_customer_account
+from app.dependencies.auth import _get_token_from_request, bearer_scheme, get_current_user, is_customer_account
+from app.services import guided_checkout_service as guided
 from app.schemas.billing import (
     BillingConfigResponse,
     BillingOverviewResponse,
@@ -169,3 +172,44 @@ def create_billing_portal_session_route(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class GuidedCheckoutRequest(BaseModel, extra="forbid"):
+    code: str = Field(pattern=r"^[a-z0-9_]{1,64}$")
+    plan: Literal["monthly", "yearly"]
+    email: EmailStr | None = None
+    project_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{24}$")
+    version: str = Field(max_length=16)
+    due_cents: StrictInt
+    renewal_cents: StrictInt
+    accepted: StrictBool
+    request_id: UUID
+
+
+@router.get("/guided-checkout/{code}")
+def guided_options(code: str):
+    if not guided.enabled():
+        raise HTTPException(status_code=404, detail="Checkout pilot is unavailable.")
+    plans = guided.INTERVALS if code in guided.get_package_catalog() else (
+        [code.rsplit("_", 1)[-1]] if code in guided.STORAGE else []
+    )
+    if not plans:
+        raise HTTPException(status_code=404, detail="Unknown selection.")
+    return {"options": [guided.quote(code, plan) for plan in plans]}
+
+
+@router.post("/guided-checkout")
+def guided_checkout(payload: GuidedCheckoutRequest, request: Request,
+                    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
+    token, _ = _get_token_from_request(request, credentials)
+    user = get_current_user(request, credentials) if token else None
+    if user:
+        _require_customer_billing(user)
+    try:
+        return guided.create_checkout(payload, user)
+    except MaintenanceCheckoutError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Check the project and billing information.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Unable to verify checkout. Try again shortly.") from exc

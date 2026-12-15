@@ -13,8 +13,6 @@ from app.database import get_database
 from app.services.maintenance_checkout_service import maintenance_price_matches
 from app.services.paid_addon_service import (
     _user_can_purchase_for_project,
-    sync_paid_addon_invoice_event,
-    sync_paid_addon_subscription_event,
 )
 from app.services.project_entitlement_service import (
     maintenance_scheduled_start_at,
@@ -278,14 +276,12 @@ def sync_maintenance_subscription_event(event: dict[str, Any]) -> dict[str, Any]
     payload = ((event.get("data") or {}).get("object") or {}) if isinstance(event, dict) else {}
     if not isinstance(payload, dict):
         return {"updated": False, "reason": "invalid_payload"}
-    if _metadata_item_type(payload) == "addon":
-        return sync_paid_addon_subscription_event(event)
 
     subscription_id = _normalize(payload.get("id"))
     if not subscription_id:
         return {"updated": False, "reason": "missing_subscription_id"}
 
-    return _sync_bound_subscription_state(payload, subscription_id)
+    return _route_subscription_event(event, payload, subscription_id)
 
 
 def _sync_bound_subscription_state(
@@ -369,8 +365,6 @@ def sync_maintenance_invoice_event(event: dict[str, Any]) -> dict[str, Any]:
     payload = ((event.get("data") or {}).get("object") or {}) if isinstance(event, dict) else {}
     if not isinstance(payload, dict):
         return {"updated": False, "reason": "invalid_payload"}
-    if _metadata_item_type(payload) == "addon":
-        return sync_paid_addon_invoice_event(event)
 
     subscription = payload.get("subscription")
     if not subscription:
@@ -383,4 +377,24 @@ def sync_maintenance_invoice_event(event: dict[str, Any]) -> dict[str, Any]:
     if not subscription_id:
         return {"updated": False, "reason": "missing_subscription_id"}
 
+    return _route_subscription_event(event, payload, subscription_id)
+
+
+def _route_subscription_event(event, payload, subscription_id):
+    from app.services.recurring_addon_service import reconcile
+
+    # Maintenance has an authoritative project binding. Reject a conflicting
+    # add-on claim instead of relying on a client reference or event metadata.
+    bound = _find_project_id_by_subscription_id(subscription_id)
+    if not bound or _metadata_item_type(payload) == "addon" or get_database()["orders"].find_one(
+        {"stripe_subscription_id": subscription_id, "item_type": "addon"}
+    ):
+        try:
+            result = reconcile(event, subscription_id, invoice=event["type"].startswith("invoice."))
+        except ValueError as exc:
+            return {"updated": False, "reason": str(exc)}
+        if result is not None:
+            return result
+        if _metadata_item_type(payload) == "addon":
+            return {"updated": False, "reason": "paid_addon_order_not_found"}
     return _sync_bound_subscription_state(payload, subscription_id)

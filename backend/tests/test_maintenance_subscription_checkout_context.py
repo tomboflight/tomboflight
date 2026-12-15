@@ -76,6 +76,7 @@ class MaintenanceSubscriptionCheckoutContextTests(unittest.TestCase):
             "projects": _Collection([self.project]),
             "users": _Collection([self.user]),
             "project_members": _Collection([]),
+            "orders": _Collection([]),
         }
         self.subscription = {
             "id": "sub_owner",
