@@ -127,29 +127,98 @@
     `;
   }
 
+  function maintenanceProjectId() {
+    const context = currentContext || {};
+    const project = context.activeProject || {};
+    const entitlement = context.activeEntitlement || {};
+    return String(
+      context.currentWorkspace?.projectId || context.projectId ||
+      entitlement.project_id || project.project_id || project.id || project._id || "",
+    ).trim();
+  }
+
   function renderMaintenanceLinks() {
     const monthlyLink = document.querySelector("[data-maintenance-monthly-link]");
     const yearlyLink = document.querySelector("[data-maintenance-yearly-link]");
-    const paymentLinks = (window.TOL_CONFIG && window.TOL_CONFIG.PAYMENT_LINKS) || {};
-    const packageCode = String((currentContext && currentContext.packageCode) || "").trim();
-    const monthlyHref = paymentLinks[`${packageCode}_maintenance_monthly`] || "";
-    const yearlyHref = paymentLinks[`${packageCode}_maintenance_yearly`] || "";
+    const projectId = maintenanceProjectId();
+    const userId = String(currentUser?.id || currentUser?._id || currentUser?.user_id || "").trim();
+    const hasSubscription = Boolean(currentContext?.activeEntitlement?.maintenance_stripe_subscription_id);
+    const available = Boolean(projectId && userId && !hasSubscription);
+    [[monthlyLink, "monthly"], [yearlyLink, "yearly"]].forEach(function ([link, interval]) {
+      if (!link) return;
+      link.style.display = available ? "" : "none";
+      link.removeAttribute("href");
+      link.removeAttribute("target");
+      link.removeAttribute("rel");
+      link.dataset.maintenanceInterval = interval;
+      if (available) link.href = "#maintenance";
+    });
 
-    if (monthlyLink) {
-      monthlyLink.style.display = monthlyHref ? "" : "none";
-      if (monthlyHref) {
-        monthlyLink.href = monthlyHref;
-        monthlyLink.target = "_blank";
-        monthlyLink.rel = "noopener noreferrer";
-      }
+    let statusNode = document.querySelector("[data-maintenance-checkout-status]");
+    const linkGroup = (monthlyLink || yearlyLink)?.parentElement;
+    if (!statusNode && linkGroup) {
+      statusNode = document.createElement("p");
+      statusNode.setAttribute("data-maintenance-checkout-status", "");
+      statusNode.setAttribute("role", "status");
+      statusNode.className = "card-copy";
+      linkGroup.insertAdjacentElement("beforebegin", statusNode);
     }
-    if (yearlyLink) {
-      yearlyLink.style.display = yearlyHref ? "" : "none";
-      if (yearlyHref) {
-        yearlyLink.href = yearlyHref;
-        yearlyLink.target = "_blank";
-        yearlyLink.rel = "noopener noreferrer";
+    if (statusNode) {
+      statusNode.textContent = available
+        ? "Choose a plan to verify your project and billing schedule before opening secure checkout."
+        : hasSubscription
+          ? "Maintenance is already linked to this project. Use the billing portal or contact support to change or restart it."
+          : "Open your project from the dashboard to start maintenance. If your project is missing, contact Tomb of Light support before paying.";
+    }
+  }
+
+  let maintenanceCheckoutPending = false;
+
+  async function startMaintenanceCheckout(event, link) {
+    event.preventDefault();
+    if (maintenanceCheckoutPending) return;
+    const statusNode = document.querySelector("[data-maintenance-checkout-status]");
+    const projectId = maintenanceProjectId();
+    const interval = link.dataset.maintenanceInterval;
+    if (!projectId || !currentUser || !["monthly", "yearly"].includes(interval)) {
+      app.setStatus(statusNode, "Open your project from the dashboard before choosing maintenance.", "error");
+      return;
+    }
+    maintenanceCheckoutPending = true;
+    const links = document.querySelectorAll("[data-maintenance-monthly-link], [data-maintenance-yearly-link]");
+    links.forEach(function (item) {
+      item.setAttribute("aria-disabled", "true");
+      item.setAttribute("aria-busy", "true");
+    });
+    app.setStatus(statusNode, "Checking your project, billing profile, and maintenance start date…", "info");
+    try {
+      const result = await app.apiRequest(
+        `/billing/projects/${encodeURIComponent(projectId)}/maintenance-checkout`,
+        { method: "POST", body: JSON.stringify({ billing_interval: interval }) },
+      );
+      const url = new URL(String(result?.checkout_url || ""));
+      if (url.origin !== "https://checkout.stripe.com" || url.username || url.password) {
+        throw new Error("Checkout URL could not be verified.");
       }
+      app.setStatus(statusNode, "Opening secure checkout. Review the amount and first billing date before confirming.", "info");
+      window.location.href = url.toString();
+    } catch (error) {
+      const detail = error?.data?.detail || {};
+      const safeCodes = [
+        "maintenance_project_forbidden", "maintenance_billing_review_required",
+        "maintenance_provider_unavailable", "maintenance_price_unavailable",
+        "maintenance_checkout_pending", "maintenance_start_pending", "maintenance_interval_invalid",
+      ];
+      const message = safeCodes.includes(detail.code) && typeof detail.message === "string"
+        ? detail.message
+        : "Maintenance checkout could not be verified. Please retry shortly or contact Tomb of Light support before paying.";
+      app.setStatus(statusNode, message, "error");
+    } finally {
+      maintenanceCheckoutPending = false;
+      links.forEach(function (item) {
+        item.removeAttribute("aria-disabled");
+        item.removeAttribute("aria-busy");
+      });
     }
   }
 
@@ -622,14 +691,8 @@
     document
       .querySelectorAll("[data-maintenance-monthly-link], [data-maintenance-yearly-link]")
       .forEach(function (link) {
-        const defaultLabel = link.textContent.trim() || "Start Maintenance";
-        link.addEventListener("click", function () {
-          link.setAttribute("aria-busy", "true");
-          link.textContent = "Opening secure checkout...";
-          window.setTimeout(function () {
-            link.removeAttribute("aria-busy");
-            link.textContent = defaultLabel;
-          }, 4500);
+        link.addEventListener("click", function (event) {
+          return startMaintenanceCheckout(event, link);
         });
       });
 

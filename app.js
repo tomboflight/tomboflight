@@ -751,6 +751,12 @@
     const projectId = String(options.projectId || getSavedUserProjectId(user)).trim();
     const email = String(user.email || "").trim().toLowerCase();
     const billingInterval = inferBillingInterval(purchaseType, slug);
+    if (purchaseType === "maintenance") {
+      const billingUrl = new URL("/billing.html", window.location.origin);
+      billingUrl.searchParams.set("maintenance", billingInterval);
+      if (projectId) billingUrl.searchParams.set("project_id", projectId);
+      return billingUrl.toString();
+    }
     const contextReference = buildCheckoutClientReference({
       userId,
       projectId,
@@ -768,14 +774,9 @@
       if (purchaseType !== "maintenance" && promoCode) {
         parsed.searchParams.set("prefilled_promo_code", promoCode);
       }
-      if (purchaseType === "maintenance") {
-        return sanitizeMaintenanceCheckoutUrl(parsed.toString());
-      }
       return parsed.toString();
     } catch (_error) {
-      return purchaseType === "maintenance"
-        ? sanitizeMaintenanceCheckoutUrl(normalizedUrl)
-        : normalizedUrl;
+      return normalizedUrl;
     }
   }
 
@@ -1736,6 +1737,16 @@
     document.querySelectorAll("[data-payment-link]").forEach(function (link) {
       const slug = link.dataset.paymentLink;
       const existingHref = String(link.getAttribute("href") || "").trim();
+      const purchaseType =
+        link.dataset.paymentType || inferPurchaseTypeFromSlug(slug);
+      if (purchaseType === "maintenance") {
+        link.href = buildCheckoutLinkWithContext(existingHref || "billing.html", { slug, purchaseType });
+        link.removeAttribute("target");
+        link.removeAttribute("rel");
+        link.removeAttribute("aria-disabled");
+        delete link.dataset.directStripeCheckout;
+        return;
+      }
       const hasDirectStripeHref = configureDirectStripeCheckout(link, existingHref);
       const checkoutFrozen = link.getAttribute("aria-disabled") === "true";
       if (checkoutFrozen) {
@@ -1753,8 +1764,6 @@
       }
       const resolved = paymentLinks[slug];
       const originalLabel = link.textContent.trim() || "Start Checkout";
-      const purchaseType =
-        link.dataset.paymentType || inferPurchaseTypeFromSlug(slug);
       const campaign = String(
         link.dataset.campaign || getActiveCampaignCode(),
       )
