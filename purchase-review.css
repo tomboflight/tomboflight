@@ -1,0 +1,25 @@
+:root { color-scheme: dark; background: #081524; color: #f3f2e9; font: 17px/1.55 system-ui, sans-serif; }
+* { box-sizing: border-box; }
+body { margin: 0; background: radial-gradient(ellipse at 80% 0%, #173657, transparent 60%); min-height: 100vh; }
+main { width: min(100% - 2rem, 40rem); margin: auto; padding-bottom: 3rem; }
+header, .agree, #choices label { display: flex; align-items: center; gap: .8rem; }
+header { justify-content: space-between; border-bottom: 1px solid #42617d; padding-block: 1.5rem; margin-bottom: 2rem; }
+header a, h1 { font: 1.55rem Georgia, serif; text-decoration: none; }
+header span { font-size: .85rem; color: #aecee9; }
+a, h2, #schedule { color: #edd098; }
+h1 { font-size: clamp(2rem, 6vw, 3.1rem); margin: 1rem 0; }
+h2, legend { font-weight: 650; font-size: 1.15rem; margin: 0; }
+section, #choices label { background: #11283e; border: 1px solid #42617d; border-radius: .8rem; padding: 1rem; }
+p { margin: .5rem 0 1rem; color: #d1deeb; }
+p:last-child { margin-bottom: 0; }
+fieldset { margin: 1.5rem 0 0; border: 0; padding: 0; min-width: 0; }
+#choices label { margin-top: .6rem; cursor: pointer; }
+#choices label:has(:checked) { border-color: #edc479; }
+.agree { align-items: flex-start; padding-block: .6rem; }
+input { accent-color: #f2d197; width: 1.25rem; height: 1.25rem; flex-shrink: 0; }
+input[type=email], button { display: block; border-radius: .6rem; width: 100%; height: auto; font: inherit; padding: .8rem; }
+input[type=email] { border: 1px solid #6b849d; margin-top: .3rem; background: #081524; }
+button { color: #0a1930; background: #f4d494; font-weight: 700; border: 0; cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+:focus-visible { outline: 3px solid #a3d4ff; outline-offset: 3px; }
+#message:not(:empty) { padding: 1rem 0; color: #fbe2b1; }

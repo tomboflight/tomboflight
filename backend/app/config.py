@@ -162,6 +162,8 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("UPLOAD_ALLOW_ADMIN_QUARANTINE_OVERRIDE"),
     )
 
+    guided_checkout_enabled: bool = Field(default=False, validation_alias="GUIDED_CHECKOUT_ENABLED")
+    stripe_guided_card_configuration: str = Field(default="", validation_alias="STRIPE_GUIDED_CARD_CONFIGURATION")
     stripe_secret_key: str = Field(
         default="",
         validation_alias=AliasChoices("STRIPE_SECRET_KEY"),

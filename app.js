@@ -1758,6 +1758,15 @@
         delete link.dataset.directStripeCheckout;
         return;
       }
+      const config = window.TOL_CONFIG || {};
+      if (config.GUIDED_CHECKOUT_ENABLED === true &&
+          (config.TOL_PRICING.corePackages.some((item) => item.slug === slug) ||
+           /^(extra_storage_10gb|vault_expansion_(25|50)gb)_(monthly|yearly)$/.test(slug))) {
+        link.href = "purchase-review.html?code=" + encodeURIComponent(slug);
+        link.removeAttribute("target");
+        link.removeAttribute("data-direct-stripe-checkout");
+        return;
+      }
       const hasDirectStripeHref = configureDirectStripeCheckout(link, existingHref);
       const checkoutFrozen = link.getAttribute("aria-disabled") === "true";
       if (checkoutFrozen) {
@@ -2126,6 +2135,7 @@
     clearCsrfToken,
     saveUser,
     getSavedUser,
+    getSavedUserProjectId,
     clearUser,
     clearSession,
     apiRequest,

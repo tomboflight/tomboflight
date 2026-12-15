@@ -637,6 +637,8 @@
 
   window.TOL_CONFIG = Object.assign({}, window.TOL_CONFIG || {}, {
     TOL_PRICING,
+    // A local sandbox also needs a dedicated Stripe test account on the API.
+    GUIDED_CHECKOUT_ENABLED: isLocal && window.TOL_CONFIG?.GUIDED_CHECKOUT_ENABLED === true,
     API_BASE_URL: isLocal
       ? preferredLocalApiBaseUrl
       : "https://tomboflight.com/api-gateway",

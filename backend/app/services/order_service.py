@@ -883,6 +883,9 @@ def _retrieve_checkout_session(session_id: str) -> dict[str, Any]:
         session.to_dict_recursive() if hasattr(session, "to_dict_recursive") else dict(session)
     )
     require_checkout_payload_not_retired(payload)
+    if (payload.get("metadata") or {}).get("checkout_version") == "card-v1":
+        from app.services.guided_checkout_service import verify_checkout
+        return verify_checkout(payload)
     return payload
 
 
@@ -1690,7 +1693,7 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
     event_type = event.get("type", "")
     data = _event_object(event)
 
-    if event_type != "checkout.session.completed":
+    if event_type not in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
         return {
             "order_id": None,
             "ignored": True,
@@ -1744,6 +1747,9 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
     existing_session_order = orders.find_one({"stripe_session_id": session_id})
     user = _get_user_by_email(email)
     if existing_session_order:
+        if ((session.get("metadata") or {}).get("checkout_version") == "card-v1"
+                and existing_session_order.get("status") not in PAID_ORDER_STATUSES):
+            return {"order_id": None, "reason": "guided_order_no_longer_paid", "type": event_type}
         existing_user_id = _normalize(str(existing_session_order.get("user_id") or ""))
         incoming_user_id = _normalize(str((user or {}).get("_id") or (user or {}).get("id") or ""))
         existing_email = _normalize_email(existing_session_order.get("email"))
@@ -2044,6 +2050,7 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
                 "addon_code": addon_code,
                 "purchase_code": purchase_code,
                 "paid_addon_verified": True,
+                "stripe_recurring_price_id": purchase["price_id"] if session.get("subscription") else None,
                 "payment_verified_at": datetime.now(UTC),
                 "payment_verification": {"method": "stripe_webhook", "verified": True},
             }

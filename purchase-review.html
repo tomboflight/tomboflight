@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, nofollow">
+    <meta name="referrer" content="no-referrer">
+    <title>Review your purchase | Tomb of Light</title>
+    <link rel="stylesheet" href="purchase-review.css">
+    <script defer src="config.js"></script>
+    <script defer src="app.js"></script>
+    <script defer src="purchase-review.js"></script>
+  </head>
+  <body>
+    <main>
+      <header><a href="index.html">Tomb of Light</a><span>Test checkout</span></header>
+      <a href="pricing.html">← Back to pricing</a>
+      <h1 id="title">Review your purchase</h1>
+      <aside id="message" role="status" aria-live="polite">Checking the price…</aside>
+      <form id="purchase" hidden>
+        <section>
+          <h2 id="due"></h2>
+          <p id="included"></p>
+          <label for="email">Account email</label>
+          <input name="email" id="email" type="email" autocomplete="email" required>
+          <p id="signin">Already have an account? <a href="signin.html">Sign in</a></p>
+        </section>
+        <fieldset>
+          <legend id="plans">Choose your maintenance plan</legend>
+          <div id="choices"></div>
+        </fieldset>
+        <p id="schedule" role="status"></p>
+        <p>Stripe will show applicable tax and the final total before you pay. Choose the card you want to use for this purchase and future renewals on the next screen.</p>
+        <label class="agree">
+          <input id="consent" type="checkbox" required disabled>
+          <span id="terms">Select a plan to review the renewal terms.</span>
+        </label>
+        <p>Cancel future renewals in <a href="billing.html">Billing</a> before the next charge. Review the <a href="terms.html">terms</a> and <a href="privacy.html">privacy policy</a>.</p>
+        <button id="continue" type="submit" disabled>Continue to Stripe</button>
+      </form>
+    </main>
+  </body>
+</html>
