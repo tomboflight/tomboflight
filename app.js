@@ -722,6 +722,13 @@
 
   function buildCheckoutClientReference(payload) {
     const input = payload && typeof payload === "object" ? payload : {};
+    if (input.itemType === "addon" || input.itemType === "extra") {
+      // Payment Links discard references containing query-string punctuation.
+      // Send only a project hint. The server verifies the buyer and catalog item.
+      const objectId = /^[a-f0-9]{24}$/i;
+      if (!objectId.test(input.userId) || !objectId.test(input.projectId)) return "";
+      return `tol2a_${input.userId}_${input.projectId}`.toLowerCase();
+    }
     const params = new URLSearchParams();
     const packageCode = stripMaintenanceSuffix(input.packageCode || input.slug || "");
     params.set("v", "1");
@@ -767,7 +774,11 @@
     });
     try {
       const parsed = new URL(normalizedUrl, window.location.origin);
-      parsed.searchParams.set("client_reference_id", contextReference);
+      if (contextReference) {
+        parsed.searchParams.set("client_reference_id", contextReference);
+      } else {
+        parsed.searchParams.delete("client_reference_id");
+      }
       if (email) {
         parsed.searchParams.set("prefilled_email", email);
       }

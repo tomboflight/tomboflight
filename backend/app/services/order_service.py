@@ -953,6 +953,11 @@ def _extract_checkout_context(session: dict[str, Any]) -> dict[str, str]:
     raw_reference = _normalize(session.get("client_reference_id"))
     if not raw_reference:
         return {}
+    # A browser hint can target only a verified add-on. Never use it to bind
+    # a package, subscription, or user identity.
+    hint = re.fullmatch(r"tol2a_([a-f0-9]{24})_([a-f0-9]{24})", raw_reference)
+    if hint:
+        return {"addon_user_id": hint[1], "addon_project_id": hint[2]}
     if not raw_reference.startswith("tol:"):
         return {}
     try:
@@ -1221,6 +1226,72 @@ def _match_addon_code_from_product(
     return candidate or name_matches[0]
 
 
+def _payment_link_addon_code(session: dict[str, Any], price: dict[str, Any]) -> str:
+    """Resolve shared Stripe products using the expanded price and server catalog."""
+    product = price["product"]
+    tags = product.get("metadata") or {}
+    family = tags.get("product_family")
+    recurring = price.get("recurring")
+    is_service = family == "service"
+    if not is_service and not (
+        family == "add_on" and (recurring or tags.get("billing_type") == "recurring")
+    ):
+        return ""
+
+    if (
+        price.get("billing_scheme") != "per_unit"
+        or price.get("transform_quantity")
+        or price.get("custom_unit_amount")
+    ):
+        raise ValueError("Checkout requires a fixed per-unit add-on price.")
+
+    if is_service:
+        if (
+            session.get("mode") != "payment" or session.get("subscription")
+            or price.get("type") != "one_time" or recurring is not None
+            or tags.get("billing_type") != "one_time"
+        ):
+            raise ValueError("Service checkout requires a one-time payment.")
+        base = code = normalize_addon_code(tags.get("service_code"))
+        addon = get_addon(code) or {}
+        if addon.get("fulfillment_type") != "manual_service" or addon.get("billing_type") != "one_time":
+            raise ValueError("Unknown checkout service.")
+        name = addon["display_name"].replace("Rush Delivery ", "Rush Delivery — ", 1)
+        expected_name = f"Service — {name}"
+    else:
+        if (
+            session.get("mode") != "subscription"
+            or not _normalize(session.get("subscription")).startswith("sub_")
+            or price.get("type") != "recurring" or tags.get("billing_type") != "recurring"
+            or not isinstance(recurring, dict) or recurring.get("interval") not in ("month", "year")
+            or recurring.get("interval_count") != 1 or recurring.get("usage_type") != "licensed"
+        ):
+            raise ValueError("Invalid recurring add-on checkout.")
+        # Each product has one base code. Its monthly and annual prices buy distinct SKUs.
+        base = _normalize(tags.get("addon_code"))
+        plan, suffix = (
+            ("monthly", " Monthly") if recurring["interval"] == "month" else ("yearly", " Annual")
+        )
+        code = f"{base}_{plan}"
+        addon = get_addon(code) or {}
+        if addon.get("billing_type") != plan or not addon["display_name"].endswith(suffix):
+            raise ValueError("Unknown recurring add-on plan.")
+        expected_name = f"Add-On — {addon['display_name'].removesuffix(suffix)}"
+
+    if (
+        addon.get("status") != "active" or addon.get("addon_code") != code
+        or _normalize(product.get("name")) != expected_name
+    ):
+        raise ValueError("Checkout product name does not match the approved add-on.")
+    for source in (tags, session.get("metadata") or {}):
+        if source.get("item_type") and _normalize(source["item_type"]).lower() not in {"addon", "extra", "service"}:
+            raise ValueError("Conflicting checkout item type.")
+        for key in ("addon_code", "service_code", "package_code", "package_slug"):
+            if source.get(key) and normalize_addon_code(source[key]) not in {base, code}:
+                raise ValueError("Conflicting checkout add-on identifiers.")
+    return code
+
+
 def _extract_verified_catalog_purchase_from_session(session: dict[str, Any]) -> dict[str, Any]:
     """Verify a base-package or add-on purchase against the server catalog."""
 
@@ -1244,7 +1315,7 @@ def _extract_verified_catalog_purchase_from_session(session: dict[str, Any]) -> 
         or (product_obj.get("metadata") or {}).get("package_code")
         or context.get("package_code")
     )
-    addon_code = _match_addon_code_from_product(
+    addon_code = _payment_link_addon_code(session, price_obj) or _match_addon_code_from_product(
         raw_code=raw_code,
         product_name=product_name,
     )
@@ -1576,7 +1647,7 @@ def _record_escalated_addon_payment(
         "package_name": purchase.get("package_name"),
         "price_label": purchase.get("price_label"),
         "item_type": "addon",
-        "billing_plan": "one_time",
+        "billing_plan": purchase["billing_plan"],
         "source": "stripe_webhook",
         "status": "paid",
         "fulfillment_status": FULFILLMENT_ESCALATED,
@@ -1764,6 +1835,13 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
     target_project_id = _extract_target_project_id(session)
     target_project: dict[str, Any] | None = None
     if item_type == "addon":
+        # Only use the hint for the buyer established from the paid session.
+        # The project still has to pass the usual ownership and package checks.
+        original_target = target_project_id
+        if not target_project_id and addon_code not in NFT_ADDON_CODES:
+            context = _extract_checkout_context(session)
+            if context.get("addon_user_id") == str(user["_id"]):
+                target_project_id = context["addon_project_id"]
         if not target_project_id:
             return _record_escalated_addon_payment(
                 user=user,
@@ -1792,7 +1870,7 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
                 session=session,
                 purchase=purchase,
                 reason=str(exc),
-                project_id=target_project_id,
+                project_id=original_target,
             )
 
     customer_id = _normalize(session.get("customer"))
