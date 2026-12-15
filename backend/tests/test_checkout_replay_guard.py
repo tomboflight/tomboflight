@@ -242,25 +242,44 @@ class CheckoutReplayPolicyTests(unittest.TestCase):
     def test_new_checkout_concurrent_insert_returns_winning_order(self):
         existing = {"_id": ObjectId(OWNER_ID), "user_id": OWNER_ID,
                     "email": self.user["email"], "stripe_session_id": FRESH_SESSION}
+        # Use a paid, taxed session so the real catalog and total checks run
+        # before the simulated race between checkout recording and the webhook.
+        session = {
+            "id": FRESH_SESSION, "mode": "payment", "status": "complete",
+            "payment_status": "paid", "customer_details": {"email": self.user["email"]},
+            "currency": "usd", "amount_subtotal": 320_000, "amount_total": 336_000,
+            "total_details": {"amount_discount": 0, "amount_tax": 16_000, "amount_shipping": 0},
+            "line_items": {"has_more": False, "data": [{
+                "quantity": 1, "amount_subtotal": 320_000, "amount_discount": 0,
+                "amount_tax": 16_000, "amount_total": 336_000, "currency": "usd",
+                "price": {
+                    "id": "price_test_legacy_plus", "unit_amount": 320_000,
+                    "currency": "usd", "tax_behavior": "exclusive",
+                    "product": {"id": "prod_test_legacy_plus", "name": "Legacy Plus",
+                                "metadata": {"package_code": "legacy_plus"}},
+                },
+            }]},
+        }
         orders = Mock()
         orders.find_one.side_effect = [None, existing]
         orders.insert_one.side_effect = DuplicateKeyError("synthetic race")
         with (
             patch.object(order_service, "_get_orders_collection", return_value=orders),
-            patch.object(order_service, "_retrieve_checkout_session", return_value={
-                "id": FRESH_SESSION, "customer_details": {"email": self.user["email"]},
-            }),
-            patch.object(order_service, "_extract_verified_package_purchase_from_session",
-                         return_value={"package_code": "legacy_plus", "package_name": "Legacy Plus",
-                                       "price_label": "$3,200", "billing_plan": "one_time"}),
-            patch.object(order_service, "_extract_target_project_id", return_value=""),
-            patch.object(order_service, "_serialize_order", return_value={"id": OWNER_ID}),
+            patch.object(order_service, "_retrieve_checkout_session", return_value=session),
+            patch.object(order_service, "manual_fulfillment_mode_enabled", return_value=False),
+            patch.object(order_service, "_serialize_order", return_value={"id": OWNER_ID}) as serialize,
             patch.object(order_service, "_attach_project_to_paid_package_order") as provision,
             patch.object(order_service, "_trigger_package_provisioning") as reconcile,
         ):
             self.assertEqual(order_service._create_verified_paid_package_order(
                 user=self.user, session_id=FRESH_SESSION
             ), {"id": OWNER_ID})
+            orders.insert_one.assert_called_once()
+            attempted = orders.insert_one.call_args.args[0]
+            self.assertEqual(attempted["amount_total_cents"], 336_000)
+            self.assertEqual(attempted["catalog_amount_cents"], 320_000)
+            self.assertEqual(attempted["currency"], "usd")
+            serialize.assert_called_once_with(existing)
             provision.assert_not_called()
             reconcile.assert_not_called()
 
