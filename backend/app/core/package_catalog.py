@@ -205,7 +205,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "max_org_nodes": 0,
         "max_uploads": 3,
         "max_zoom_layers": 0,
-        "max_storage_gb": 0.25,
+        "max_storage_gb": 1,
         "can_build_household": False,
         "can_build_family_tree": True,
         "can_build_org_chart": False,
@@ -225,7 +225,6 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "guided_intake": True,
         "allowed_addons": [
             "extra_upload_pack",
-            "extra_storage",
             "portrait_polish",
             "rush_delivery",
             "tribute_narration",
@@ -254,7 +253,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "max_org_nodes": 0,
         "max_uploads": 5,
         "max_zoom_layers": 0,
-        "max_storage_gb": 0.5,
+        "max_storage_gb": 2,
         "can_build_household": False,
         "can_build_family_tree": True,
         "can_build_org_chart": False,
@@ -274,7 +273,6 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "guided_intake": True,
         "allowed_addons": [
             "extra_upload_pack",
-            "extra_storage",
             "portrait_polish",
             "rush_delivery",
             "tribute_narration",
@@ -302,7 +300,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "max_org_nodes": 0,
         "max_uploads": 10,
         "max_zoom_layers": 0,
-        "max_storage_gb": 1,
+        "max_storage_gb": 5,
         "can_build_household": False,
         "can_build_family_tree": True,
         "can_build_org_chart": False,
@@ -321,7 +319,6 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "guided_intake": True,
         "allowed_addons": [
             "extra_upload_pack",
-            "extra_storage",
             "portrait_polish",
             "rush_delivery",
             "tribute_narration",
@@ -348,7 +345,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "max_org_nodes": 0,
         "max_uploads": 20,
         "max_zoom_layers": 2,
-        "max_storage_gb": 3,
+        "max_storage_gb": 10,
         "can_build_household": True,
         "can_build_family_tree": True,
         "can_build_org_chart": False,
@@ -390,7 +387,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "max_org_nodes": 0,
         "max_uploads": 50,
         "max_zoom_layers": 4,
-        "max_storage_gb": 10,
+        "max_storage_gb": 25,
         "can_build_household": True,
         "can_build_family_tree": True,
         "can_build_org_chart": False,
@@ -432,7 +429,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "max_org_nodes": 0,
         "max_uploads": 100,
         "max_zoom_layers": 5,
-        "max_storage_gb": 25,
+        "max_storage_gb": 50,
         "can_build_household": True,
         "can_build_family_tree": True,
         "can_build_org_chart": False,
@@ -475,7 +472,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "max_org_nodes": 0,
         "max_uploads": 250,
         "max_zoom_layers": 999,
-        "max_storage_gb": 50,
+        "max_storage_gb": 100,
         "can_build_household": True,
         "can_build_family_tree": True,
         "can_build_org_chart": False,
@@ -506,7 +503,6 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "allowed_addons": [
             "extra_mapped_person",
             "extra_zoom_layer",
-            "extra_storage",
             "rush_delivery",
             "on_site_photo_scanning",
             "additional_narration_minute",
@@ -532,7 +528,7 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "organization_nodes_enabled": True,
         "max_uploads": 25,
         "max_zoom_layers": 2,
-        "max_storage_gb": 5,
+        "max_storage_gb": 25,
         "can_build_household": False,
         "can_build_family_tree": False,
         "can_build_org_chart": True,
@@ -572,7 +568,6 @@ PACKAGE_CATALOG: dict[str, dict[str, Any]] = {
         "allowed_addons": [
             "extra_org_level",
             "extra_admin_seat",
-            "extra_storage",
             "rush_delivery",
             "command_report_addon",
         ],
@@ -692,8 +687,13 @@ ADDON_CATALOG: dict[str, dict[str, Any]] = {
         "display_name": "Extra Storage",
         "price_usd": 50,
         "billing_type": "recurring_or_one_time",
-        "allowed_lanes": ["portrait", "household", "network", "organization"],
-        "status": "active",
+        # Read former grants only on the plans which supported this generic code.
+        "allowed_packages": [
+            "legacy_snapshot", "legacy_portrait_intro", "digital_legacy_portrait",
+            "family_estate_concierge", "command_structure_network",
+        ],
+        "requires_package_allowlist": False,
+        "status": "retired",
     },
     "portrait_polish": {
         "addon_code": "portrait_polish",
@@ -828,7 +828,10 @@ def get_package_catalog() -> dict[str, dict[str, Any]]:
 
 
 def get_addon_catalog() -> dict[str, dict[str, Any]]:
-    return deepcopy(ADDON_CATALOG)
+    return {
+        key: deepcopy(value) for key, value in ADDON_CATALOG.items()
+        if value.get("status") != "retired"
+    }
 
 
 def normalize_package_code(package_code: Any) -> str:

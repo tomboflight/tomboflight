@@ -170,7 +170,7 @@ def test_storage_variants_apply_the_purchased_capacity_not_a_generic_ten_gb():
     resolved = entitlement_service.resolve_project_entitlements(
         "family_estate_concierge", ["vault_expansion_50gb_yearly"]
     )
-    assert resolved["max_storage_gb"] == 100.0
+    assert resolved["max_storage_gb"] == 150.0
 
 
 def test_package_specific_rush_sku_cannot_cross_package_boundaries():
@@ -194,4 +194,4 @@ def test_manual_service_skus_are_lane_scoped_without_fabricating_capacity():
     )
     assert "family_correction_cycle" in resolved["active_addons"]
     assert resolved["max_members"] == 30
-    assert resolved["max_storage_gb"] == 25
+    assert resolved["max_storage_gb"] == 50
