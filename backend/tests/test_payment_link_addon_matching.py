@@ -125,24 +125,42 @@ class PaymentLinkAddonTests(TestCase):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 _verify(session)
 
+    def test_project_hint_is_scoped_to_addons_and_rejects_malformed_values(self):
+        buyer, project = str(ObjectId()), str(ObjectId())
+        reference = f"tol2a_{buyer}_{project}"
+        self.assertEqual(
+            orders._extract_checkout_context({"client_reference_id": reference}),
+            {"addon_user_id": buyer, "addon_project_id": project},
+        )
+        self.assertEqual(orders._extract_target_project_id({"client_reference_id": reference}), "")
+        for invalid in (reference + "_more", reference[:-1], "tol2a_buyer_project", "tol2a_"):
+            with self.subTest(reference=invalid):
+                self.assertEqual(orders._extract_checkout_context({"client_reference_id": invalid}), {})
+
     def test_webhook_records_verified_and_unassigned_payments_once(self):
         user = {"_id": ObjectId(), "email": "buyer@example.com", "status": "active"}
         project = {"_id": ObjectId(), "package_code": "command_structure_network"}
-        for linked in (True, False):
+        for case in ("legacy", "linked", "missing", "wrong_buyer", "forbidden"):
+            linked = case in ("legacy", "linked")
             session = _session("extra_admin_seat", "Extra Admin Seat", 19000, "year")
-            if linked:
+            if case == "legacy":
                 session["client_reference_id"] = f"tol:v=1&t=extra&p={project['_id']}"
+            elif case != "missing":
+                buyer = ObjectId() if case == "wrong_buyer" else user["_id"]
+                session["client_reference_id"] = f"tol2a_{buyer}_{project['_id']}"
             event = {"type": "checkout.session.completed", "data": {"object": {"id": session["id"]}}}
             db = Mock()
             db.find_one.return_value = None
             db.insert_one.return_value = SimpleNamespace(inserted_id=ObjectId())
             with (
-                self.subTest(linked=linked),
+                self.subTest(case=case),
                 patch.object(orders, "_retrieve_checkout_session", return_value=session),
                 patch.object(orders, "_get_user_by_email", return_value=user),
                 patch.object(orders, "_get_orders_collection", return_value=db),
                 patch.object(orders, "validate_paid_addon_purchase_target", return_value=project) as authorize,
             ):
+                if case == "forbidden":
+                    authorize.side_effect = ValueError("Project belongs to another buyer.")
                 first = orders.upsert_order_from_stripe_event(event)
                 stored = db.insert_one.call_args.args[0]
                 self.assertEqual(stored["billing_plan"], "yearly")
@@ -157,7 +175,10 @@ class PaymentLinkAddonTests(TestCase):
                     )
                     self.assertEqual(stored["project_id"], project["_id"])
                 else:
-                    authorize.assert_not_called()
+                    if case == "forbidden":
+                        authorize.assert_called_once()
+                    else:
+                        authorize.assert_not_called()
                     self.assertNotIn("project_id", stored)
                     self.assertEqual(stored["fulfillment_status"], orders.FULFILLMENT_ESCALATED)
                 db.find_one.return_value = {**stored, "_id": db.insert_one.return_value.inserted_id}

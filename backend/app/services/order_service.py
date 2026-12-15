@@ -953,6 +953,11 @@ def _extract_checkout_context(session: dict[str, Any]) -> dict[str, str]:
     raw_reference = _normalize(session.get("client_reference_id"))
     if not raw_reference:
         return {}
+    # A browser hint can target only a verified add-on. Never use it to bind
+    # a package, subscription, or user identity.
+    hint = re.fullmatch(r"tol2a_([a-f0-9]{24})_([a-f0-9]{24})", raw_reference)
+    if hint:
+        return {"addon_user_id": hint[1], "addon_project_id": hint[2]}
     if not raw_reference.startswith("tol:"):
         return {}
     try:
@@ -1830,6 +1835,13 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
     target_project_id = _extract_target_project_id(session)
     target_project: dict[str, Any] | None = None
     if item_type == "addon":
+        # Only use the hint for the buyer established from the paid session.
+        # The project still has to pass the usual ownership and package checks.
+        original_target = target_project_id
+        if not target_project_id and addon_code not in NFT_ADDON_CODES:
+            context = _extract_checkout_context(session)
+            if context.get("addon_user_id") == str(user["_id"]):
+                target_project_id = context["addon_project_id"]
         if not target_project_id:
             return _record_escalated_addon_payment(
                 user=user,
@@ -1858,7 +1870,7 @@ def upsert_order_from_stripe_event(event: dict[str, Any]) -> dict[str, Any]:
                 session=session,
                 purchase=purchase,
                 reason=str(exc),
-                project_id=target_project_id,
+                project_id=original_target,
             )
 
     customer_id = _normalize(session.get("customer"))
