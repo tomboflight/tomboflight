@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { expect, test } from "@playwright/test";
 
 
@@ -235,4 +236,61 @@ test("Vault upload shows the storage error without suggesting a package change",
   await page.locator("input[name=consent_attested]").check();
   await page.locator("[data-vault-upload-submit]").click();
   await expect(page.locator("[data-vault-upload-status]")).toContainText(detail);
+});
+
+// A synthetic one-page PDF without metadata or active content.
+const SAMPLE_PDF = Buffer.from(
+  "JVBERi0xLjcKJYGBgYEKCjEgMCBvYmoKPDwKL1R5cGUgL1BhZ2VzCi9LaWRzIFsgMyAwIFIgXQovQ291bnQgMQo+PgplbmRvYmoKCjIgMCBvYmoKPDwKL1R5cGUgL0NhdGFsb2cKL1BhZ2VzIDEgMCBSCj4+CmVuZG9iagoKMyAwIG9iago8PAovVHlwZSAvUGFnZQovUGFyZW50IDEgMCBSCi9SZXNvdXJjZXMgPDwKPj4KL01lZGlhQm94IFsgMCAwIDMwIDMwIF0KPj4KZW5kb2JqCgp4cmVmCjAgNAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMTYgMDAwMDAgbiAKMDAwMDAwMDA3NiAwMDAwMCBuIAowMDAwMDAwMTI2IDAwMDAwIG4gCgp0cmFpbGVyCjw8Ci9TaXplIDQKL1Jvb3QgMiAwIFIKPj4KCnN0YXJ0eHJlZgoyMTUKJSVFT0Y=",
+  "base64",
+);
+
+async function loadVaultPDFs(page, handleFile) {
+  await seedCustomerSession(page);
+  await installVaultRoutes(page);
+  await page.route(/\/uploads\/(allowed|restricted)\/(preview|download)/, handleFile);
+  const items = ["allowed", "restricted", "download-only"].map((id) => ({
+    id, original_filename: id + ".pdf", content_type: "application/pdf",
+    asset_type: "vault_document", privacy_scope: "private_to_owner", scan_status: "clean",
+    permissions: { can_preview: id !== "download-only", can_download: id !== "restricted" },
+  }));
+  await page.route("**/uploads/vault/family/family-vault-1?*", (route) => route.fulfill({ json: { items } }));
+  await page.goto("/vault-upload.html?family_id=family-vault-1", { waitUntil: "networkidle" });
+  await page.locator("[data-vault-load-uploads]").click();
+  await expect(page.locator("[data-vault-upload-card]")).toHaveCount(3);
+}
+
+test("Vault PDFs use an explicit authenticated download without a frame or new tab", async ({ page }) => {
+  const requests = [];
+  await loadVaultPDFs(page, async (route) => {
+    const request = route.request();
+    requests.push(new URL(request.url()).pathname);
+    expect(request.headers().authorization).toBe("Bearer vault-phase22-token");
+    return route.fulfill({ contentType: "application/pdf", body: SAMPLE_PDF });
+  });
+  const card = page.locator('[data-vault-upload-card="allowed"]');
+  const restricted = page.locator('[data-vault-upload-card="restricted"]');
+  await expect(page.locator("[data-preview-upload-id], iframe")).toHaveCount(0);
+  await expect(restricted.locator("[data-download-upload-id]")).toHaveCount(0);
+  await expect(page.locator('[data-download-upload-id="download-only"]')).toBeVisible();
+  expect(requests).toEqual([]);
+  const startUrl = page.url();
+  const download = page.waitForEvent("download");
+  await card.getByRole("button", { name: "Download PDF" }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe("allowed.pdf");
+  expect(await readFile(await file.path())).toEqual(SAMPLE_PDF);
+  expect(requests).toEqual(["/uploads/allowed/download"]);
+  expect(page.context().pages()).toHaveLength(1);
+  expect(page.url()).toBe(startUrl);
+  await expect(page.locator('a[href^="blob:"]')).toHaveCount(0);
+});
+
+test("Vault PDF downloads respect revoked access", async ({ page }) => {
+  const downloads = [];
+  page.on("download", (file) => downloads.push(file));
+  const detail = "Permission to download this PDF has changed.";
+  await loadVaultPDFs(page, (route) => route.fulfill({ status: 403, json: { detail } }));
+  await page.locator('[data-download-upload-id="allowed"]').click();
+  await expect(page.locator("[data-vault-family-status]")).toHaveText(detail);
+  expect(downloads).toHaveLength(0);
 });

@@ -22,7 +22,7 @@ def test_protected_upload_surfaces_use_hardened_shared_assets():
     assert "upload-hub.js?v=20260909-step9" in _read("upload-hub.html")
     assert "portrait-upload.js?v=20260909-step9" in _read("portrait-upload.html")
     assert "verification-upload.js?v=20260909-step9" in _read("verification-upload.html")
-    assert "vault-upload.js?v=20261228-vault-status" in _read("vault-upload.html")
+    assert "vault-upload.js?v=20261228-vault-pdf" in _read("vault-upload.html")
 
 
 def _labeler(path: str) -> str:
@@ -123,4 +123,4 @@ def test_legacy_cache_contracts_recognize_step9_asset_revisions():
     assert '"20260909-step9"\n                    if asset == "portrait-upload.js"' in phase18
     assert '"portrait-upload.js": "20260909-step9"' in integrity
     assert '"verification-upload.js": "20260909-step9"' in integrity
-    assert '"vault-upload.js": "20261228-vault-status"' in integrity
+    assert '"vault-upload.js": "20261228-vault-pdf"' in integrity

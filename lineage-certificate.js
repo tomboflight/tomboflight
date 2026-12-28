@@ -64,8 +64,8 @@
       if (!loadBtn) return;
       loadBtn.disabled = isLoading;
       loadBtn.textContent = isLoading
-        ? "Generating..."
-        : "Generate Certificate";
+        ? "Loading preview..."
+        : "Preview Certificate";
     }
 
     function escapeHtml(value) {
@@ -414,26 +414,26 @@
               <img class="exec-cert-logo" src="images/tol-watermark-clean.png" alt="Tomb of Light logo" />
               <div>
                 <div class="exec-cert-brandname">Tomb of Light</div>
-                <div class="exec-cert-brandsub">Executive Lineage Certificate</div>
+                <div class="exec-cert-brandsub">Executive Lineage Certificate Preview</div>
               </div>
             </div>
-            <div class="exec-cert-badge">${safe(certificate.status, "recorded")}</div>
+            <div class="exec-cert-badge">Preview</div>
           </div>
 
           <div class="exec-cert-title">
-            <div class="exec-cert-eyebrow">Certified Lineage Record</div>
+            <div class="exec-cert-eyebrow">Current family record</div>
             <h2>${safe(family.family_name, "Unnamed Family")}</h2>
             <p>Certificate ID: ${safe(certificate.certificate_id)}</p>
           </div>
 
           <div class="exec-cert-grid">
             <div class="exec-cert-card">
-              <div class="exec-cert-label">Issued At</div>
+              <div class="exec-cert-label">Preview generated at</div>
               <div class="exec-cert-value">${safe(certificate.issued_at)}</div>
             </div>
 
             <div class="exec-cert-card">
-              <div class="exec-cert-label">Integrity Hash</div>
+              <div class="exec-cert-label">Preview integrity hash</div>
               <div class="exec-cert-value">${safe(certificate.integrity_hash)}</div>
             </div>
 
@@ -484,19 +484,13 @@
 
           <div class="exec-cert-footer">
             <div class="exec-cert-statement">
-              This executive certificate reflects the lineage structure, verification state,
-              and recorded family summary currently stored in the Tomb of Light platform.
+              This preview reflects the current family record. Its timestamp and integrity hash
+              can change each time you open it. Issued versions are saved separately.
             </div>
 
-            <div class="exec-cert-signatures">
-              <div>
-                <div class="exec-cert-line"></div>
-                <div class="exec-cert-signlabel">Authorized Platform Record</div>
-              </div>
-              <div>
-                <div class="exec-cert-line"></div>
-                <div class="exec-cert-signlabel">Founder / Steward Approval</div>
-              </div>
+            <div class="exec-cert-statement">
+              Verification records passed: ${safe(summary.verification_pass_count)}.
+              Verified members: ${safe(summary.verified_member_count)} of ${safe(summary.member_count)}.
             </div>
           </div>
         </section>
@@ -584,7 +578,7 @@
       clearStatus();
       showEmptyState(false);
       showOutput(true);
-      output.innerHTML = "<p>Loading certificate...</p>";
+      output.innerHTML = "<p>Loading certificate preview...</p>";
 
       try {
         setFamilyIdInUrl(familyId);

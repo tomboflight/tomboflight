@@ -334,12 +334,12 @@
             "Lineage Certificate",
             certificateIncluded
               ? certificateReady
-                ? "Your verified lineage certificate is ready to review."
-                : "Included with your package and awaiting the required production/verification state."
+                ? "You can review the current family record. Opening the preview does not issue a certificate."
+                : "This status follows your intake stage. Family Tree can show a preview of your current record before final delivery."
               : "This deliverable is not included with the active package.",
             certificateIncluded ? (certificateReady ? "Ready" : "Pending production") : "Not included",
             withContext("lineage-certificate.html", context),
-            certificateReady ? "View Certificate" : "Awaiting Production",
+            certificateReady ? "Preview Certificate" : "Awaiting Production",
             certificateReady,
           ));
 

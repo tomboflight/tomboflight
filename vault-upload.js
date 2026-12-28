@@ -672,11 +672,6 @@
         media = document.createElement("img");
         media.alt = filename || "Protected Vault image";
         media.style.cssText = "display:block;max-width:100%;max-height:70vh;margin:auto;border-radius:12px;object-fit:contain;";
-      } else if (normalizedType === "application/pdf") {
-        media = document.createElement("iframe");
-        media.title = filename || "Protected PDF document";
-        media.setAttribute("sandbox", "");
-        media.style.cssText = "display:block;width:100%;height:70vh;border:0;border-radius:12px;";
       } else if (normalizedType.startsWith("audio/")) {
         media = document.createElement("audio");
         media.controls = true;
@@ -701,12 +696,13 @@
   }
 
   function canPreviewUpload(upload) {
+    // Sandboxed frames cannot reliably display PDFs. Keep PDFs on the
+    // authenticated download path and respect the separate download grant.
     const contentType = String(upload.content_type || "").toLowerCase();
     return (
       contentType.startsWith("image/") ||
       contentType.startsWith("audio/") ||
-      contentType.startsWith("video/") ||
-      contentType === "application/pdf"
+      contentType.startsWith("video/")
     );
   }
 
@@ -754,6 +750,7 @@
         const canChangePrivacy = permissions.can_change_privacy === true;
         const contentType = String(upload.content_type || "");
         const isImage = contentType.toLowerCase().startsWith("image/");
+        const isPdf = contentType.split(";", 1)[0].trim().toLowerCase() === "application/pdf";
         const version = Number(upload.version || 1);
         const preview = isImage && permissions.can_preview === true
           ? `<div class="helper" style="display:block;margin:0 0 1rem;min-height:120px;" data-vault-preview-container>
@@ -795,6 +792,7 @@
               </label>
             ` : ""}
 
+            ${isPdf && canDownload ? '<p class="card-copy">To read this PDF, download a copy to a device you trust.</p>' : ""}
             <div class="inline-actions" style="margin-top: 1rem">
               ${canPreview ? `<button
                 class="btn btn-secondary"
@@ -811,7 +809,7 @@
                 data-download-upload-id="${escapeHtml(uploadId)}"
                 data-download-upload-name="${escapeHtml(upload.original_filename || "download")}"
               >
-                Download
+                ${isPdf ? "Download PDF" : "Download"}
               </button>` : ""}
               ${canReplace ? `<button
                 class="btn btn-primary"
