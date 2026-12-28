@@ -454,7 +454,7 @@
           setStatus(
             pageStatus,
             hasResolvedVaultAccess
-              ? "Your active package does not include a private Vault scope."
+              ? "Your active package does not include private household vault access or another Vault option."
               : "Unable to verify private Vault access. Please return to Dashboard or try again shortly.",
             hasResolvedVaultAccess ? "warning" : "info",
           );
