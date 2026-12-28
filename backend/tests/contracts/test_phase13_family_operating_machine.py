@@ -75,7 +75,7 @@ class TestPhase13FamilyOperatingMachine(unittest.TestCase):
             with self.subTest(html_path=html_path, asset=asset):
                 self.assertIn(f'{asset}?v={revision}', _read(html_path))
         for html_path, asset, asset_revision in (
-            ("portrait-upload.html", "portrait-upload.js", "20260909-step9"),
+            ("portrait-upload.html", "portrait-upload.js", "20261228-portrait-replace"),
             ("admin-control-center.html", "admin-control-center.js", "20260911-command-center"),
         ):
             with self.subTest(html_path=html_path, asset=asset):

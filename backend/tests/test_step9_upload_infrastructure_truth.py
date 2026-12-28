@@ -20,10 +20,9 @@ def test_protected_upload_surfaces_use_hardened_shared_assets():
         assert "auth.js?v=20260914-upload-auth" in html
 
     assert "upload-hub.js?v=20260909-step9" in _read("upload-hub.html")
-    assert "portrait-upload.js?v=20260909-step9" in _read("portrait-upload.html")
+    assert "portrait-upload.js?v=20261228-portrait-replace" in _read("portrait-upload.html")
     assert "verification-upload.js?v=20260909-step9" in _read("verification-upload.html")
-    # Vault source was not changed in this slice, so its asset identity remains asset-specific.
-    assert "vault-upload.js?v=20260829-phase22" in _read("vault-upload.html")
+    assert "vault-upload.js?v=20261228-vault-replace" in _read("vault-upload.html")
 
 
 def _labeler(path: str) -> str:
@@ -120,8 +119,8 @@ def test_legacy_cache_contracts_recognize_step9_asset_revisions():
         assert f'("{page}", "app.js"): "20260914-upload-auth"' in recovery
         assert f'("{page}", "auth.js"): "20260914-upload-auth"' in recovery
 
-    assert '("portrait-upload.html", "portrait-upload.js", "20260909-step9")' in phase13
-    assert '"20260909-step9"\n                    if asset == "portrait-upload.js"' in phase18
-    assert '"portrait-upload.js": "20260909-step9"' in integrity
+    assert '("portrait-upload.html", "portrait-upload.js", "20261228-portrait-replace")' in phase13
+    assert '"20261228-portrait-replace"\n                    if asset == "portrait-upload.js"' in phase18
+    assert '"portrait-upload.js": "20261228-portrait-replace"' in integrity
     assert '"verification-upload.js": "20260909-step9"' in integrity
-    assert '"vault-upload.js": "20260829-phase22"' in integrity
+    assert '"vault-upload.js": "20261228-vault-replace"' in integrity

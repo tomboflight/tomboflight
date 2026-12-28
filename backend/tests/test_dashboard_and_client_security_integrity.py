@@ -23,6 +23,7 @@ PORTAL_CACHE_OVERRIDES = {
         "dashboard-step8.js": "20260907-step8",
         "dashboard-intake.js": "20260829-vault-ready",
     },
+    "lineage-certificate.html": {"lineage-certificate.js": "20261228-certificate-preview"},
     "link-keys.html": {"link-keys.js": "20260823-phase13-1"},
     "upload-hub.html": {
         "app.js": "20260914-upload-auth",
@@ -31,7 +32,7 @@ PORTAL_CACHE_OVERRIDES = {
     "portrait-upload.html": {
         "app.js": "20260914-upload-auth",
         "auth.js": "20260914-upload-auth",
-        "portrait-upload.js": "20260909-step9",
+        "portrait-upload.js": "20261228-portrait-replace",
     },
     "verification-upload.html": {
         "app.js": "20260914-upload-auth",
@@ -41,7 +42,7 @@ PORTAL_CACHE_OVERRIDES = {
     "vault-upload.html": {
         "app.js": "20260914-upload-auth",
         "auth.js": "20260914-upload-auth",
-        "vault-upload.js": "20260829-phase22",
+        "vault-upload.js": "20261228-vault-replace",
     },
     "tree-view.html": {"tree-view.js": "20260823-phase13-1"},
 }

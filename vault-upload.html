@@ -94,8 +94,9 @@
               </div>
               <div class="helper" style="margin-top: 1rem">
                 Vault files are not used in cinematic production by default.
-                They remain private to you or your co-owner unless you
-                explicitly change the privacy scope. Uploads may be reviewed
+                Files are private to you by default. The Household admins option
+                includes the billing owner, active co-owners and family managers.
+                Uploads may be reviewed
                 for security, fraud prevention, compliance, and service
                 fulfillment. Uploading a file does not guarantee delivery or
                 legal validation.
@@ -189,7 +190,7 @@
                         Private to me and co-owner
                       </option>
                       <option value="household_private" data-vault-household-privacy hidden>
-                        Household members
+                        Household admins
                       </option>
                       <option value="linked_family_shared" data-vault-linked-privacy hidden>
                         Approved linked family
@@ -328,6 +329,12 @@
               </div>
 
               <div
+                class="helper"
+                data-vault-replacement-status
+                aria-live="polite"
+                style="display: none"
+              ></div>
+              <div
                 class="grid-3"
                 data-vault-uploads-list
                 style="margin-top: 1.25rem"
@@ -443,6 +450,6 @@
     <script src="config.js?v=20260828-phase21-1"></script>
     <script src="app.js?v=20260914-upload-auth"></script>
     <script src="auth.js?v=20260914-upload-auth"></script>
-    <script src="vault-upload.js?v=20260829-phase22"></script>
+    <script src="vault-upload.js?v=20261228-vault-replace"></script>
   </body>
 </html>

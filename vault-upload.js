@@ -132,16 +132,6 @@
     syncReleaseTimingFields();
   }
 
-  function isEntitlementError(msg) {
-    return (
-      msg.includes("can_use_household_vault") ||
-      msg.includes("vault") ||
-      msg.includes("entitlement") ||
-      msg.includes("package") ||
-      msg.includes("permission")
-    );
-  }
-
   function uploadStatusLabel(upload) {
     if (upload.quarantined) return "quarantined — under security review";
     const scanStatus = String(upload.scan_status || "").toLowerCase();
@@ -150,27 +140,50 @@
       return "blocked — security scan incomplete";
     }
     if (upload.deletion_status === "pending") return "deletion pending";
+    if (["blocked", "rejected"].includes(upload.replacement_status)) {
+      return "replacement blocked";
+    }
+    if (scanStatus !== "clean") return "security review pending";
     if (upload.superseded || upload.is_current_version === false) {
       return "previous version";
     }
-    const vs = String(upload.verification_status || "").toLowerCase();
+    const vs = normalizeValue(upload.verification_status);
     if (vs === "rejected") return "rejected";
     if (vs === "needs_correction") return "needs correction";
-    if (vs === "approved" || scanStatus === "clean") return "stored securely";
-    if (vs === "pending" || scanStatus === "pending") return "security review pending";
-    if (upload.id || upload._id) return "stored securely";
-    return "pending review";
+    if (upload.permissions?.can_download === false) return "download unavailable";
+    return "security scan passed";
   }
 
-  function uploadResponseState(payload) {
-    const statusPayload = payload?.upload_status;
-    return normalizeValue(
-      (statusPayload && typeof statusPayload === "object" ? statusPayload.state : statusPayload) ||
-        payload?.upload?.upload_status ||
-        payload?.upload?.availability_status ||
-        payload?.upload?.scan_status ||
-        "processing",
-    );
+  function reportVaultResult(node, payload, replacing = false) {
+    const record = payload?.replacement || payload?.upload || {};
+    const status = payload?.upload_status;
+    const state = normalizeValue(status?.state || status || record.availability_status);
+    const scan = normalizeValue(status?.scan_status || record.scan_status);
+    const replacement = normalizeValue(record.replacement_status);
+    const subject = replacing ? "Replacement" : "Vault file";
+    const blocked = ["blocked", "quarantined", "unavailable", "infected", "error", "skipped", "rejected"];
+    if (record.quarantined || [state, scan, normalizeValue(record.scan_status), replacement].some(
+      (value) => blocked.includes(value),
+    )) {
+      const reason = record.quarantined || state === "quarantined"
+        ? "quarantined for security review"
+        : "blocked by security or storage checks";
+      setStatus(node, `${subject} ${reason}. Check the file list before trying again.`, "error");
+      return;
+    }
+    if (!["ready", "available", "clean"].includes(state) || scan !== "clean") {
+      setStatus(node, `${subject} readiness is unconfirmed. Check the file list for updates.`, "info");
+      return;
+    }
+    if (status?.download_ready !== true || (replacing &&
+        (record.is_current_version !== true || replacement !== "current"))) {
+      setStatus(node, `${subject} passed scanning, but availability is unconfirmed. Check the file list.`, "warning");
+      return;
+    }
+    const message = replacing
+      ? `Replacement confirmed as the current version${record.version ? " (" + record.version + ")" : ""}.`
+      : "Vault file stored. Your privacy and release settings apply.";
+    setStatus(node, message, "success");
   }
 
   function getFamilyIdFromUrl() {
@@ -211,6 +224,7 @@
 
   async function configureVaultScope(scope) {
     if (!availableVaultScopes.includes(scope)) return;
+    clearStatus(document.querySelector("[data-vault-replacement-status]"));
     const requestedFamilyId = scopeRequiresFamily(scope) ? getFamilyIdFromUrl() : "";
     currentVaultScope = scope;
     currentFamilyId = "";
@@ -330,16 +344,7 @@
           "Vault workspace ready. Select a member and upload a vault file.";
       }
     } catch (error) {
-      const msg = error.message || "Unable to load family record.";
-      if (isEntitlementError(msg)) {
-        setStatus(
-          familyStatus,
-          "Your active package does not include private household vault access. Contact support if you believe this is an error.",
-          "error",
-        );
-      } else {
-        setStatus(familyStatus, msg, "error");
-      }
+      setStatus(familyStatus, error.message || "Unable to load family record.", "error");
     }
   }
 
@@ -449,7 +454,7 @@
           setStatus(
             pageStatus,
             hasResolvedVaultAccess
-              ? "Your active package does not include a private Vault scope."
+              ? "Your active package does not include private household vault access or another Vault option."
               : "Unable to verify private Vault access. Please return to Dashboard or try again shortly.",
             hasResolvedVaultAccess ? "warning" : "info",
           );
@@ -667,11 +672,6 @@
         media = document.createElement("img");
         media.alt = filename || "Protected Vault image";
         media.style.cssText = "display:block;max-width:100%;max-height:70vh;margin:auto;border-radius:12px;object-fit:contain;";
-      } else if (normalizedType === "application/pdf") {
-        media = document.createElement("iframe");
-        media.title = filename || "Protected PDF document";
-        media.setAttribute("sandbox", "");
-        media.style.cssText = "display:block;width:100%;height:70vh;border:0;border-radius:12px;";
       } else if (normalizedType.startsWith("audio/")) {
         media = document.createElement("audio");
         media.controls = true;
@@ -696,27 +696,32 @@
   }
 
   function canPreviewUpload(upload) {
+    // Sandboxed frames cannot reliably display PDFs. Keep PDFs on the
+    // authenticated download path and respect the separate download grant.
     const contentType = String(upload.content_type || "").toLowerCase();
     return (
       contentType.startsWith("image/") ||
       contentType.startsWith("audio/") ||
-      contentType.startsWith("video/") ||
-      contentType === "application/pdf"
+      contentType.startsWith("video/")
     );
   }
 
-  function privacyOptionsMarkup(privacy, vaultScope) {
+  function privacyOptions(vaultScope) {
     const options = [
       ["private_to_owner", "Private to me only"],
       ["private_to_owner_and_co_owner", "Me and co-owner"],
     ];
     if (vaultScope === "household") {
-      options.push(["household_private", "Household members"]);
+      options.push(["household_private", "Household admins"]);
     }
     if (vaultScope === "linked_family") {
       options.push(["linked_family_shared", "Approved linked family"]);
     }
-    return options
+    return options;
+  }
+
+  function privacyOptionsMarkup(privacy, vaultScope) {
+    return privacyOptions(vaultScope)
       .map(function (option) {
         return `<option value="${option[0]}" ${privacy === option[0] ? "selected" : ""}>${option[1]}</option>`;
       })
@@ -749,6 +754,7 @@
         const canChangePrivacy = permissions.can_change_privacy === true;
         const contentType = String(upload.content_type || "");
         const isImage = contentType.toLowerCase().startsWith("image/");
+        const isPdf = contentType.split(";", 1)[0].trim().toLowerCase() === "application/pdf";
         const version = Number(upload.version || 1);
         const preview = isImage && permissions.can_preview === true
           ? `<div class="helper" style="display:block;margin:0 0 1rem;min-height:120px;" data-vault-preview-container>
@@ -790,6 +796,7 @@
               </label>
             ` : ""}
 
+            ${isPdf && canDownload ? '<p class="card-copy">To read this PDF, download a copy to a device you trust.</p>' : ""}
             <div class="inline-actions" style="margin-top: 1rem">
               ${canPreview ? `<button
                 class="btn btn-secondary"
@@ -806,7 +813,7 @@
                 data-download-upload-id="${escapeHtml(uploadId)}"
                 data-download-upload-name="${escapeHtml(upload.original_filename || "download")}"
               >
-                Download
+                ${isPdf ? "Download PDF" : "Download"}
               </button>` : ""}
               ${canReplace ? `<button
                 class="btn btn-primary"
@@ -843,6 +850,8 @@
               hidden
               type="file"
               data-replacement-file-for="${escapeHtml(uploadId)}"
+              data-replacement-privacy="${escapeHtml(privacy)}"
+              data-replacement-scope="${escapeHtml(uploadVaultScope)}"
               accept=".jpg,.jpeg,.png,.webp,.pdf,.mp3,.m4a,.wav,.webm,.ogg,.mp4,.mov,.ogv,image/jpeg,image/png,image/webp,application/pdf,audio/mpeg,audio/mp4,audio/wav,audio/webm,audio/ogg,audio/x-wav,video/mp4,video/webm,video/quicktime,video/ogg"
             />
           </div>
@@ -908,7 +917,7 @@
   }
 
   async function replaceUpload(uploadId, fileInput) {
-    const statusNode = document.querySelector("[data-vault-family-status]");
+    const statusNode = document.querySelector("[data-vault-replacement-status]");
     const file = fileInput?.files?.[0];
     if (!file) return;
     const fileError = validateVaultFile(file);
@@ -919,17 +928,35 @@
     }
     const card = fileInput.closest("[data-vault-upload-card]");
     const privacySelect = card?.querySelector("[data-vault-privacy-upload-id]");
+    const privacy = fileInput.dataset.replacementPrivacy;
+    const audience = privacyOptions(fileInput.dataset.replacementScope)
+      .find(([scope]) => scope === privacy)?.[1];
+    if (!audience || (privacySelect && privacySelect.value !== privacy)) {
+      fileInput.value = "";
+      setStatus(statusNode, "Save or refresh file privacy before replacing this file.", "error");
+      return;
+    }
+    const confirmed = window.confirm(
+      `Upload a new version with the “${audience}” privacy setting?\n\n` +
+      "I confirm that I have the lawful right and authority to upload this replacement and any required permission from the living individual involved or a minor’s parent or legal guardian.\n\n" +
+      "I understand that Tomb of Light may review this file for security, fraud prevention, compliance, and service fulfillment.",
+    );
+    if (!confirmed) {
+      fileInput.value = "";
+      setStatus(statusNode, "Replacement canceled. No file was sent.", "info");
+      return;
+    }
     const body = new FormData();
     body.append("file", file, file.name);
-    body.append("consent_attested", "true");
-    body.append("authority_attested", "true");
-    if (privacySelect?.value) body.append("privacy_scope", privacySelect.value);
+    body.append("consent_attested", String(confirmed));
+    body.append("authority_attested", String(confirmed));
+    body.append("privacy_scope", privacy);
     const fileSignature = [
       file.name,
       file.size,
       file.type,
       file.lastModified,
-      privacySelect?.value || "",
+      privacy,
     ].join(":");
     if (fileInput.dataset.idempotencyFileSignature !== fileSignature) {
       fileInput.dataset.idempotencyFileSignature = fileSignature;
@@ -946,14 +973,7 @@
           body,
         },
       );
-      const version = payload?.replacement?.version || payload?.upload?.version;
-      setStatus(
-        statusNode,
-        version
-          ? `Replacement uploaded successfully as version ${version}.`
-          : "Replacement uploaded successfully as a new version.",
-        "success",
-      );
+      reportVaultResult(statusNode, payload, true);
       delete fileInput.dataset.idempotencyKey;
       delete fileInput.dataset.idempotencyFileSignature;
       fileInput.value = "";
@@ -1169,6 +1189,7 @@
           setStatus(familyStatus, "Select a family record first.", "error");
           return;
         }
+        clearStatus(document.querySelector("[data-vault-replacement-status]"));
         currentFamilyId = familyId;
         setFamilyIdInUrl(familyId);
         await loadFamilyGraph(familyId);
@@ -1286,22 +1307,7 @@
             headers: { "Idempotency-Key": pendingVaultUploadIdempotencyKey },
             body: formData,
           });
-          const responseState = uploadResponseState(payload);
-          if (["blocked", "quarantined", "unavailable", "infected", "error"].includes(responseState)) {
-            setStatus(
-              uploadStatus,
-              "The file was received but is unavailable because its security or storage checks did not pass. No one can open it.",
-              "error",
-            );
-          } else {
-            setStatus(
-              uploadStatus,
-              ["available", "ready", "clean"].includes(responseState)
-                ? "Vault file stored securely and is now available to permitted viewers."
-                : "Vault file received securely and is processing through security review.",
-              "success",
-            );
-          }
+          reportVaultResult(uploadStatus, payload);
           pendingVaultUploadIdempotencyKey = "";
           uploadForm.reset();
           populateMemberSelects(
@@ -1311,24 +1317,7 @@
           if (listMember) listMember.value = memberId;
           await loadUploads();
         } catch (error) {
-          const msg = error.message || "Upload failed. Please try again.";
-          if (msg.toLowerCase().includes("read-only") || msg.toLowerCase().includes("maintenance")) {
-            setStatus(uploadStatus, msg, "error");
-          } else if (isEntitlementError(msg)) {
-            setStatus(
-              uploadStatus,
-              "Your active package does not allow vault file uploads. Contact support or upgrade your package.",
-              "error",
-            );
-          } else if (msg.includes("asset type")) {
-            setStatus(
-              uploadStatus,
-              "Your package does not permit this vault file type. Check your entitlements.",
-              "error",
-            );
-          } else {
-            setStatus(uploadStatus, msg, "error");
-          }
+          setStatus(uploadStatus, error.message || "Upload failed. Please try again.", "error");
         } finally {
           if (submitBtn) submitBtn.disabled = false;
         }

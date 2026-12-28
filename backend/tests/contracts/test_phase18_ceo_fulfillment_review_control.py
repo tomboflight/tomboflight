@@ -71,7 +71,7 @@ class TestPhase18CeoFulfillmentReviewControl(unittest.TestCase):
         for html_path, asset in expected.items():
             with self.subTest(html_path=html_path):
                 expected_version = (
-                    "20260909-step9"
+                    "20261228-portrait-replace"
                     if asset == "portrait-upload.js"
                     else "20260911-command-center"
                     if asset == "admin-control-center.js"
