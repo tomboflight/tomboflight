@@ -63,6 +63,7 @@
   function uploadStatusLabel(upload) {
   const scanStatus = normalizeValue(upload.scan_status);
   if (upload.quarantined) return "blocked — security review required";
+  if (normalizeValue(upload.replacement_status) === "blocked") return "replacement blocked";
   if (scanStatus === "infected") return "blocked — unsafe file detected";
   if (scanStatus === "error" || scanStatus === "skipped") {
     return "blocked — security review required";
@@ -91,14 +92,31 @@
     );
   }
 
-  function reportPortraitUploadResult(actionStatus, payload) {
+  function reportPortraitUploadResult(actionStatus, payload, replacing = false) {
     const state = uploadResponseState(payload);
-    if (["blocked", "quarantined", "unavailable", "infected", "error"].includes(state)) {
+    const record = payload?.replacement || payload?.upload || {};
+    const replacementState = normalizeValue(record.replacement_status);
+    const blockedStates = ["blocked", "quarantined", "unavailable", "infected", "error", "skipped"];
+    const blocked = [state, replacementState, record.scan_status, payload?.upload_status?.scan_status]
+      .some((value) => blockedStates.includes(normalizeValue(value)));
+    if (record.quarantined || blocked) {
       setStatus(
         actionStatus,
         "The portrait was received but is blocked because its security or private-storage checks did not pass.",
         "error",
       );
+      return;
+    }
+    if (replacing) {
+      if (state === "pending_review" && replacementState === "pending_review" &&
+          record.is_current_version === false &&
+          normalizeValue(payload?.upload_status?.scan_status || record.scan_status) === "clean") {
+        setStatus(actionStatus, "Replacement portrait is pending review. The current portrait remains in place.", "info");
+      } else if (["rejected", "needs_correction"].includes(state) || replacementState === "rejected") {
+        setStatus(actionStatus, "Replacement portrait needs correction or was rejected. Check the review details.", "error");
+      } else {
+        setStatus(actionStatus, "Replacement status is unconfirmed. Check the portrait list before trying again.", "info");
+      }
       return;
     }
     setStatus(
@@ -504,8 +522,7 @@
       const listMember = document.querySelector("[data-portrait-list-member]");
       if (memberSelect) memberSelect.value = memberId;
       if (listMember) listMember.value = memberId;
-      reportPortraitUploadResult(actionStatus, payload);
-      await loadUploads();
+      if (await loadUploads()) reportPortraitUploadResult(actionStatus, payload);
     } catch (error) {
       setStatus(actionStatus, error.message || "Unable to upload portrait.", "error");
     } finally {
@@ -801,8 +818,7 @@
       if (memberSelect) memberSelect.value = memberId;
       if (listMember) listMember.value = memberId;
 
-      reportPortraitUploadResult(actionStatus, payload);
-      await loadUploads();
+      if (await loadUploads()) reportPortraitUploadResult(actionStatus, payload);
     } catch (error) {
       console.error("Portrait upload failed:", error);
       setStatus(
@@ -895,10 +911,22 @@
       input.value = "";
       return;
     }
+    const confirmed = window.confirm(
+      "Select OK to confirm both statements and upload this replacement portrait.\n\n" +
+      "I confirm that I have the lawful right and authority to upload this image and, where required, " +
+      "permission from the living individual involved or from the parent or legal guardian of a minor.\n\n" +
+      "I understand that Tomb of Light may review uploaded materials for workflow, support, security, " +
+      "fraud prevention, compliance, and service fulfillment.",
+    );
+    if (!confirmed) {
+      input.value = "";
+      setStatus(actionStatus, "Portrait replacement canceled. No file was uploaded.", "info");
+      return;
+    }
     const body = new FormData();
     body.append("file", file, file.name);
-    body.append("consent_attested", "true");
-    body.append("authority_attested", "true");
+    body.append("consent_attested", String(confirmed));
+    body.append("authority_attested", String(confirmed));
     const fileSignature = [file.name, file.size, file.type, file.lastModified].join(":");
     if (input.dataset.idempotencyFileSignature !== fileSignature) {
       input.dataset.idempotencyFileSignature = fileSignature;
@@ -914,18 +942,10 @@
           body,
         },
       );
-      const version = payload?.replacement?.version || payload?.upload?.version;
-      setStatus(
-        actionStatus,
-        version
-          ? `Replacement portrait uploaded as version ${version} and sent for review.`
-          : "Replacement portrait uploaded and sent for review.",
-        "success",
-      );
       delete input.dataset.idempotencyKey;
       delete input.dataset.idempotencyFileSignature;
       input.value = "";
-      await loadUploads();
+      if (await loadUploads()) reportPortraitUploadResult(actionStatus, payload, true);
     } catch (error) {
       setStatus(actionStatus, error.message || "Unable to replace portrait.", "error");
     }
@@ -1102,6 +1122,7 @@
 
       renderUploads(Array.isArray(payload.uploads) ? payload.uploads : []);
       setStatus(actionStatus, "Portrait uploads loaded successfully.", "success");
+      return true;
     } catch (error) {
       console.error("Load portrait uploads failed:", error);
       setStatus(

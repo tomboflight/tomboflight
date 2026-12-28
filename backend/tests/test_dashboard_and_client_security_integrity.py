@@ -32,7 +32,7 @@ PORTAL_CACHE_OVERRIDES = {
     "portrait-upload.html": {
         "app.js": "20260914-upload-auth",
         "auth.js": "20260914-upload-auth",
-        "portrait-upload.js": "20260909-step9",
+        "portrait-upload.js": "20261228-portrait-replace",
     },
     "verification-upload.html": {
         "app.js": "20260914-upload-auth",
@@ -42,7 +42,7 @@ PORTAL_CACHE_OVERRIDES = {
     "vault-upload.html": {
         "app.js": "20260914-upload-auth",
         "auth.js": "20260914-upload-auth",
-        "vault-upload.js": "20261228-vault-pdf",
+        "vault-upload.js": "20261228-vault-replace",
     },
     "tree-view.html": {"tree-view.js": "20260823-phase13-1"},
 }

@@ -706,7 +706,7 @@
     );
   }
 
-  function privacyOptionsMarkup(privacy, vaultScope) {
+  function privacyOptions(vaultScope) {
     const options = [
       ["private_to_owner", "Private to me only"],
       ["private_to_owner_and_co_owner", "Me and co-owner"],
@@ -717,7 +717,11 @@
     if (vaultScope === "linked_family") {
       options.push(["linked_family_shared", "Approved linked family"]);
     }
-    return options
+    return options;
+  }
+
+  function privacyOptionsMarkup(privacy, vaultScope) {
+    return privacyOptions(vaultScope)
       .map(function (option) {
         return `<option value="${option[0]}" ${privacy === option[0] ? "selected" : ""}>${option[1]}</option>`;
       })
@@ -846,6 +850,8 @@
               hidden
               type="file"
               data-replacement-file-for="${escapeHtml(uploadId)}"
+              data-replacement-privacy="${escapeHtml(privacy)}"
+              data-replacement-scope="${escapeHtml(uploadVaultScope)}"
               accept=".jpg,.jpeg,.png,.webp,.pdf,.mp3,.m4a,.wav,.webm,.ogg,.mp4,.mov,.ogv,image/jpeg,image/png,image/webp,application/pdf,audio/mpeg,audio/mp4,audio/wav,audio/webm,audio/ogg,audio/x-wav,video/mp4,video/webm,video/quicktime,video/ogg"
             />
           </div>
@@ -922,17 +928,35 @@
     }
     const card = fileInput.closest("[data-vault-upload-card]");
     const privacySelect = card?.querySelector("[data-vault-privacy-upload-id]");
+    const privacy = fileInput.dataset.replacementPrivacy;
+    const audience = privacyOptions(fileInput.dataset.replacementScope)
+      .find(([scope]) => scope === privacy)?.[1];
+    if (!audience || (privacySelect && privacySelect.value !== privacy)) {
+      fileInput.value = "";
+      setStatus(statusNode, "Save or refresh file privacy before replacing this file.", "error");
+      return;
+    }
+    const confirmed = window.confirm(
+      `Upload a new version with the “${audience}” privacy setting?\n\n` +
+      "I confirm that I have the lawful right and authority to upload this replacement and any required permission from the living individual involved or a minor’s parent or legal guardian.\n\n" +
+      "I understand that Tomb of Light may review this file for security, fraud prevention, compliance, and service fulfillment.",
+    );
+    if (!confirmed) {
+      fileInput.value = "";
+      setStatus(statusNode, "Replacement canceled. No file was sent.", "info");
+      return;
+    }
     const body = new FormData();
     body.append("file", file, file.name);
-    body.append("consent_attested", "true");
-    body.append("authority_attested", "true");
-    if (privacySelect?.value) body.append("privacy_scope", privacySelect.value);
+    body.append("consent_attested", String(confirmed));
+    body.append("authority_attested", String(confirmed));
+    body.append("privacy_scope", privacy);
     const fileSignature = [
       file.name,
       file.size,
       file.type,
       file.lastModified,
-      privacySelect?.value || "",
+      privacy,
     ].join(":");
     if (fileInput.dataset.idempotencyFileSignature !== fileSignature) {
       fileInput.dataset.idempotencyFileSignature = fileSignature;
