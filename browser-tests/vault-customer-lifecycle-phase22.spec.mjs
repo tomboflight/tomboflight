@@ -191,3 +191,48 @@ test("customer securely previews, versions, and deletes a Vault photo", async ({
   await expect(page.locator('[data-vault-upload-card="upload-vault-photo-2"]')).toHaveCount(0);
   await expect(page.locator("[data-vault-uploads-empty]")).toBeVisible();
 });
+
+test("Vault replacements keep their actual status after the list refreshes", async ({ page }) => {
+  await seedCustomerSession(page);
+  await installVaultRoutes(page);
+  await page.goto("/vault-upload.html?family_id=family-vault-1", { waitUntil: "networkidle" });
+  await page.locator("[data-vault-load-uploads]").click();
+  const input = page.locator('[data-replacement-file-for="upload-vault-photo-2"]');
+  await expect(page.locator("[data-vault-household-privacy]")).toHaveText("Household admins");
+  await expect(page.locator('[data-vault-privacy-upload-id] option[value="household_private"]')).toHaveText("Household admins");
+
+  for (const [state, downloadReady, current, expected, message] of [
+    ["quarantined", false, false, "error", "quarantined"],
+    ["ready", false, false, "error", "blocked"],
+    ["ready", false, true, "warning", "availability is unconfirmed"],
+    ["ready", true, true, "success", "current version (3)"],
+  ]) {
+    await page.route("**/uploads/upload-vault-photo-2/replace", (route) => route.fulfill({
+      json: {
+        upload_status: { state, scan_status: state === "ready" ? "clean" : "error", download_ready: downloadReady },
+        replacement: { version: 3, is_current_version: current, replacement_status: current ? "current" : "blocked" },
+      },
+    }), { times: 1 });
+    const refreshed = page.waitForResponse("**/uploads/vault/family/family-vault-1?*");
+    await input.setInputFiles({ name: "new.png", mimeType: "image/png", buffer: ONE_PIXEL_PNG });
+    await refreshed;
+    await expect(page.locator("[data-vault-family-status]")).toContainText("Vault files loaded");
+    const status = page.locator("[data-vault-replacement-status]");
+    await expect(status).toHaveAttribute("data-state", expected);
+    await expect(status).toContainText(message);
+  }
+});
+
+test("Vault upload shows the storage error without suggesting a package change", async ({ page }) => {
+  await seedCustomerSession(page);
+  await installVaultRoutes(page);
+  const detail = "Private vault storage is temporarily unavailable.";
+  await page.route("**/uploads/private-media", (route) => route.fulfill({ status: 503, json: { detail } }));
+  await page.goto("/vault-upload.html?family_id=family-vault-1", { waitUntil: "networkidle" });
+  await page.locator("select[name=asset_type]").selectOption("vault_photo");
+  await page.locator("input[name=vault_file]").setInputFiles({ name: "photo.png", mimeType: "image/png", buffer: ONE_PIXEL_PNG });
+  await page.locator("input[name=authority_attested]").check();
+  await page.locator("input[name=consent_attested]").check();
+  await page.locator("[data-vault-upload-submit]").click();
+  await expect(page.locator("[data-vault-upload-status]")).toContainText(detail);
+});

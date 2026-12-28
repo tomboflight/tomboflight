@@ -41,6 +41,7 @@ type AccessContextSnapshot = {
   activeProjectId: string;
   activeFamilyId: string;
   packageLane: string;
+  vaultScope: 'personal' | 'household' | null;
 };
 
 const VERIFICATION_TYPES = [
@@ -58,11 +59,24 @@ const VAULT_ASSET_TYPES: VaultAssetType[] = [
   'private_video_message'
 ];
 
+function resolveVaultScope(payload: Record<string, unknown>): AccessContextSnapshot['vaultScope'] {
+  if (payload.status !== 'active') return null;
+  const flags = asRecord(payload.entitlements);
+  const active = Array.isArray(payload.active_entitlements) ? payload.active_entitlements : [];
+  const granted = (key: string) => flags[key] === true || (flags[key] === undefined && active.includes(key));
+
+  // Preserve the personal destination when both scopes are available.
+  if (granted('can_use_personal_vault')) return 'personal';
+  if (granted('can_use_household_vault')) return 'household';
+  return null;
+}
+
 function summarizeContext(payload: Record<string, unknown>): AccessContextSnapshot {
   return {
     activeProjectId: asString(payload.active_project_id),
     activeFamilyId: asString(payload.active_family_id),
-    packageLane: asString(payload.package_lane)
+    packageLane: asString(payload.package_lane),
+    vaultScope: resolveVaultScope(payload)
   };
 }
 
@@ -132,12 +146,14 @@ export default function UploadsScreen() {
   const [mode, setMode] = useState<UploadMode>('portrait');
   const [selectedFile, setSelectedFile] = useState<MobileFileAsset | null>(null);
   const [selectedMemberId, setSelectedMemberId] = useState('');
+  const [vaultMemberId, setVaultMemberId] = useState('');
   const [verificationType, setVerificationType] = useState('supporting_family_record');
   const [vaultAssetType, setVaultAssetType] = useState<VaultAssetType>('vault_photo');
   const [consentAttested, setConsentAttested] = useState(false);
   const [authorityAttested, setAuthorityAttested] = useState(false);
   const [previewUris, setPreviewUris] = useState<Record<string, string>>({});
   const mountedRef = useRef(true);
+  const householdVault = mode === 'vault' && accessContext?.vaultScope === 'household';
 
   const members = useMemo(
     () => (Array.isArray(treePayload?.members) ? treePayload.members : []).filter(Boolean),
@@ -265,10 +281,10 @@ export default function UploadsScreen() {
 
   const submitUpload = useCallback(async () => {
     if (!accessContext?.activeFamilyId || !selectedFile) {
-      setStatusMessage('Choose a family member and a file first.');
+      setStatusMessage('An active family and a selected file are required.');
       return;
     }
-    if (!selectedMemberId) {
+    if (!householdVault && !selectedMemberId) {
       setStatusMessage('Choose the named family member this upload belongs to.');
       return;
     }
@@ -304,13 +320,17 @@ export default function UploadsScreen() {
           file: selectedFile
         });
       } else {
+        if (!accessContext.vaultScope) {
+          setStatusMessage('No personal or household Vault is available in this workspace. Refresh uploads to check access.');
+          return;
+        }
         payload = await uploadVaultFile({
           projectId: accessContext.activeProjectId,
           familyId: accessContext.activeFamilyId,
-          memberId: selectedMemberId,
+          memberId: householdVault ? vaultMemberId || undefined : selectedMemberId,
           assetType: vaultAssetType,
           privacyScope: 'private_to_owner',
-          vaultScope: 'personal',
+          vaultScope: accessContext.vaultScope,
           file: selectedFile
         });
       }
@@ -325,7 +345,7 @@ export default function UploadsScreen() {
     } finally {
       if (mountedRef.current) setIsUploading(false);
     }
-  }, [accessContext, authorityAttested, consentAttested, loadUploads, mode, selectedFile, selectedMemberId, vaultAssetType, verificationType]);
+  }, [accessContext, authorityAttested, consentAttested, householdVault, loadUploads, mode, selectedFile, selectedMemberId, vaultAssetType, vaultMemberId, verificationType]);
 
   const previewUpload = useCallback(async (upload: UploadRecordPayload) => {
     const uploadId = asString(upload.id);
@@ -395,14 +415,22 @@ export default function UploadsScreen() {
             </View>
           </SectionCard>
 
-          <SectionCard title="Named Family Member" subtitle="Every customer upload must be tied to the exact family member it belongs to.">
-            {members.length ? (
+          <SectionCard
+            title={householdVault ? 'Family Member (optional)' : 'Named Family Member'}
+            subtitle={householdVault ? 'Save a household file or tag a family member. Only you can open it.' : 'Choose the family member this upload belongs to.'}
+          >
+            {householdVault || members.length ? (
               <View style={styles.chipRow}>
+                {householdVault ? (
+                  <Pressable style={[styles.memberChip, !vaultMemberId && styles.memberChipActive]} onPress={() => setVaultMemberId('')} accessibilityRole="button" accessibilityState={{ selected: !vaultMemberId }}>
+                    <Text style={[styles.memberChipText, !vaultMemberId && styles.memberChipTextActive]}>Household file</Text>
+                  </Pressable>
+                ) : null}
                 {members.map((member) => {
                   const id = asString(member.id) || asString(member.person_id);
-                  const selected = id === selectedMemberId;
+                  const selected = id === (householdVault ? vaultMemberId : selectedMemberId);
                   return (
-                    <Pressable key={id} style={[styles.memberChip, selected && styles.memberChipActive]} onPress={() => setSelectedMemberId(id)} accessibilityRole="button" accessibilityState={{ selected }}>
+                    <Pressable key={id} style={[styles.memberChip, selected && styles.memberChipActive]} onPress={() => householdVault ? setVaultMemberId(id) : setSelectedMemberId(id)} accessibilityRole="button" accessibilityState={{ selected }}>
                       <Text style={[styles.memberChipText, selected && styles.memberChipTextActive]}>{memberName(member)}</Text>
                     </Pressable>
                   );
@@ -454,7 +482,11 @@ export default function UploadsScreen() {
                     </Pressable>
                   ))}
                 </View>
-                <Text style={styles.helperText}>This mobile flow starts with personal, owner-only Vault scope. Wider sharing remains governed by the web review and privacy controls.</Text>
+                <Text style={styles.helperText}>
+                  {accessContext.vaultScope
+                    ? `Files in your ${toHumanLabel(accessContext.vaultScope)} Vault start private to you. Manage sharing on the web.`
+                    : 'No personal or household Vault is available in this workspace.'}
+                </Text>
               </>
             ) : null}
           </SectionCard>
@@ -466,7 +498,7 @@ export default function UploadsScreen() {
             </View>
             <View style={styles.switchRow}>
               <Switch value={authorityAttested} onValueChange={setAuthorityAttested} trackColor={{ false: appTheme.colors.border, true: '#8AB6FF' }} thumbColor={authorityAttested ? appTheme.colors.primary : '#FFFFFF'} accessibilityLabel="Confirm upload authority" />
-              <Text style={styles.switchText}>I confirm this upload is authorized for the selected family member and workspace.</Text>
+              <Text style={styles.switchText}>{householdVault && !vaultMemberId ? 'I confirm I am authorized to upload this household file.' : 'I confirm this upload is authorized for the selected family member and workspace.'}</Text>
             </View>
             <Pressable style={[styles.primaryButton, isUploading && styles.buttonDisabled]} onPress={() => void submitUpload()} disabled={isUploading} accessibilityRole="button" accessibilityLabel="Submit secure upload">
               <Text style={styles.primaryButtonText}>{isUploading ? 'Uploading Securely…' : 'Submit Secure Upload'}</Text>

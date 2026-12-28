@@ -41,7 +41,7 @@ PORTAL_CACHE_OVERRIDES = {
     "vault-upload.html": {
         "app.js": "20260914-upload-auth",
         "auth.js": "20260914-upload-auth",
-        "vault-upload.js": "20260829-phase22",
+        "vault-upload.js": "20261228-vault-status",
     },
     "tree-view.html": {"tree-view.js": "20260823-phase13-1"},
 }

@@ -1268,6 +1268,19 @@ class UploadLifecycleSecurityTests(unittest.TestCase):
         self.assertTrue(payload["download_ready"])
 
     def test_quarantined_vault_create_uses_security_status_as_top_level_message(self):
+        self._check_quarantined_vault_result(replayed=False)
+
+    def test_quarantined_vault_replay_never_links_or_stores_again(self):
+        self._check_quarantined_vault_result(replayed=True)
+
+    def test_clean_local_vault_file_is_not_ready_in_production(self):
+        record = private_upload_record(storage_provider="local_disk", storage_key="")
+        with patch.object(upload_routes.settings, "environment", "production"):
+            payload = upload_routes._upload_status_payload(record)
+        self.assertEqual(payload["state"], "blocked")
+        self.assertFalse(payload["download_ready"])
+
+    def _check_quarantined_vault_result(self, *, replayed):
         quarantined = private_upload_record(
             scan_status="infected",
             quarantined=True,
@@ -1290,13 +1303,13 @@ class UploadLifecycleSecurityTests(unittest.TestCase):
             patch.object(
                 upload_routes,
                 "_begin_upload_idempotency",
-                return_value=("key-hash", "fingerprint", None),
+                return_value=("key-hash", "fingerprint", quarantined if replayed else None),
             ),
             patch.object(
                 upload_routes,
                 "store_private_media_upload",
                 AsyncMock(return_value=quarantined),
-            ),
+            ) as store,
             patch.object(
                 upload_routes,
                 "_scan_and_quarantine_upload",
@@ -1305,8 +1318,8 @@ class UploadLifecycleSecurityTests(unittest.TestCase):
             patch.object(
                 upload_routes,
                 "_ensure_upload_vault_linkage",
-                side_effect=lambda **kwargs: kwargs["upload_record"],
-            ),
+                wraps=upload_routes._ensure_upload_vault_linkage,
+            ) as link,
             patch.object(upload_routes, "_finish_upload_idempotency"),
             patch.object(upload_routes.settings, "environment", "production"),
         ):
@@ -1329,6 +1342,10 @@ class UploadLifecycleSecurityTests(unittest.TestCase):
                 )
             )
 
+        link.assert_not_called()
+        self.assertEqual(store.await_count, 0 if replayed else 1)
+        self.assertEqual(response["idempotency_replayed"], replayed)
+        self.assertFalse(response["upload_status"]["download_ready"])
         self.assertEqual(response["upload_status"]["state"], "quarantined")
         self.assertEqual(response["message"], response["upload_status"]["message"])
         self.assertNotIn("success", response["message"].lower())

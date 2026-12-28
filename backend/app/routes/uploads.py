@@ -3051,6 +3051,12 @@ def _upload_status_payload(upload_record: dict[str, Any]) -> dict[str, Any]:
     elif scan_status != "clean":
         state = "processing"
         message = "The file is awaiting security scanning."
+    elif category == "private_media" and (
+        _upload_scan_blocks_download(upload_record)
+        or not _upload_has_durable_private_storage(upload_record)
+    ):
+        state = "blocked"
+        message = "The Vault file is unavailable until private storage and access checks pass."
     elif category == "private_media":
         state = "ready"
         message = "The Vault file passed security scanning and is ready."
@@ -4020,14 +4026,15 @@ async def upload_private_media(
     if replay is not None:
         await file.close()
         replay = _resume_replayed_upload(db=db, upload_record=replay)
-        replay = _ensure_upload_vault_linkage(
-            db=db,
-            upload_record=replay,
-            current_user=current_user,
-            authorized_project_id=actual_project_id,
-            requested_vault_item_id=normalized_vault_item_id,
-            workspace_member_role=_normalize_value(context.get("member_role")),
-        )
+        if _upload_status_payload(replay)["download_ready"]:
+            replay = _ensure_upload_vault_linkage(
+                db=db,
+                upload_record=replay,
+                current_user=current_user,
+                authorized_project_id=actual_project_id,
+                requested_vault_item_id=normalized_vault_item_id,
+                workspace_member_role=_normalize_value(context.get("member_role")),
+            )
         _finish_upload_idempotency(db=db, key_hash=key_hash, upload_record=replay)
         return {
             "message": _upload_status_payload(replay)["message"],
@@ -4064,14 +4071,15 @@ async def upload_private_media(
             share_with_linked_families=share_with_linked_families,
         )
         upload_record = _scan_and_quarantine_upload(db=db, upload_record=upload_record)
-        upload_record = _ensure_upload_vault_linkage(
-            db=db,
-            upload_record=upload_record,
-            current_user=current_user,
-            authorized_project_id=actual_project_id,
-            requested_vault_item_id=normalized_vault_item_id,
-            workspace_member_role=_normalize_value(context.get("member_role")),
-        )
+        if _upload_status_payload(upload_record)["download_ready"]:
+            upload_record = _ensure_upload_vault_linkage(
+                db=db,
+                upload_record=upload_record,
+                current_user=current_user,
+                authorized_project_id=actual_project_id,
+                requested_vault_item_id=normalized_vault_item_id,
+                workspace_member_role=_normalize_value(context.get("member_role")),
+            )
         _finish_upload_idempotency(
             db=db,
             key_hash=key_hash,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 
 class LineageCertificateFamily(BaseModel):
@@ -44,8 +44,12 @@ class LineageCertificateMember(BaseModel):
 
 class LineageCertificateRelationship(BaseModel):
     id: str
-    person_1_id: Optional[str] = None
-    person_2_id: Optional[str] = None
+    person_1_id: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("person_1_id", "source_member_id")
+    )
+    person_2_id: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("person_2_id", "target_member_id")
+    )
     relationship_type: Optional[str] = None
     status: Optional[str] = None
 
