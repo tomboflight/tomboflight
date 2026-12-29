@@ -29,8 +29,13 @@ to patched upstream releases. Keep the npm aliases and the scoped overrides
 together when refreshing the lockfile. Expo Router 5.1 imports `query-string`
 directly, so the app declares it explicitly.
 
+Keep the scoped glob pins together while Expo SDK 53 needs both `glob.stream`
+and `globStream`. Glob 15 removed these interfaces. A successful prebuild can
+still miss native modules, so the compatibility suite checks actual Android
+and iOS autolinking as well as CLI asset discovery.
+
 `npm test` runs the compatibility checks before Jest. After changing dependencies,
-run `npm ci`, `npm audit --audit-level=high`, the tests and type check, then
+run `npm ci`, `npm audit --audit-level=low`, the tests and type check, then
 export web, Android and iOS bundles. When upgrading Expo, review which adapters
 and overrides are still needed and verify template extraction in a clean prebuild.
 
