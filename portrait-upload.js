@@ -15,6 +15,8 @@
   ]);
 
   let currentFamilyId = "";
+  let familyRevision = 0;
+  let listingRevision = 0;
   let currentContext = null;
   let currentGraph = { members: [] };
   let families = [];
@@ -478,6 +480,7 @@
   }
 
   async function uploadFromNamedDropBox(button, form) {
+    const revision = familyRevision;
     const actionStatus = document.querySelector("[data-portrait-action-status]");
     const memberId = String(
       button.getAttribute("data-portrait-dropbox-upload") || "",
@@ -516,6 +519,7 @@
         headers: { "Idempotency-Key": formIdempotencyKey(form, "portrait-upload") },
         body,
       });
+      if (revision !== familyRevision) return;
       clearFormIdempotencyKey(form);
       input.value = "";
       const memberSelect = document.querySelector("[data-portrait-member-select]");
@@ -524,6 +528,7 @@
       if (listMember) listMember.value = memberId;
       if (await loadUploads()) reportPortraitUploadResult(actionStatus, payload);
     } catch (error) {
+      if (revision !== familyRevision) return;
       setStatus(actionStatus, error.message || "Unable to upload portrait.", "error");
     } finally {
       button.disabled = false;
@@ -649,6 +654,27 @@
     }
   }
 
+  // A late response must never restore another subject's portrait controls.
+  function resetPortraitListing() {
+    listingRevision++;
+    clearProtectedPreviews();
+    document.querySelector("[data-portrait-uploads-list]")?.replaceChildren();
+    const empty = document.querySelector("[data-portrait-uploads-empty]");
+    if (empty) empty.style.display = "none";
+    clearStatus(document.querySelector("[data-portrait-action-status]"));
+  }
+
+  function resetPortraitFamily() {
+    familyRevision++;
+    resetPortraitListing();
+    currentFamilyId = "";
+    currentGraph = { members: [] };
+    const form = document.querySelector("[data-portrait-upload-form]");
+    form?.reset();
+    clearFormIdempotencyKey(form);
+    populateMemberSelects();
+  }
+
   async function loadFamilyGraph() {
     const familySelect = document.querySelector("[data-portrait-family-select]");
     const pageStatus = document.querySelector("[data-portrait-page-status]");
@@ -660,9 +686,9 @@
       return;
     }
 
+    const revision = ++familyRevision;
     try {
       clearStatus(actionStatus);
-      currentFamilyId = familyId;
       setFamilyIdInUrl(familyId);
       updateNav(currentContext, familyId);
 
@@ -719,6 +745,8 @@
         }
       }
 
+      if (revision !== familyRevision) return;
+      currentFamilyId = familyId;
       currentGraph = { members };
       populateMemberSelects();
 
@@ -727,7 +755,8 @@
         const listMember = document.querySelector("[data-portrait-list-member]");
         if (members.length === 1 && listMember && firstMember) {
           listMember.value = firstMember;
-          await loadUploads();
+          const loaded = await loadUploads();
+          if (!loaded || revision !== familyRevision) return;
         }
 
         pageStatus.textContent = "Portrait record loaded successfully.";
@@ -742,6 +771,7 @@
         );
       }
     } catch (error) {
+      if (revision !== familyRevision) return;
       console.error("Failed to load portrait record:", error);
       setStatus(
         actionStatus,
@@ -752,6 +782,7 @@
   }
 
   async function handlePortraitUploadSubmit(event) {
+    const revision = familyRevision;
     event.preventDefault();
 
     const form = event.currentTarget;
@@ -810,6 +841,7 @@
         body,
       });
 
+      if (revision !== familyRevision) return;
       clearFormIdempotencyKey(form);
       form.reset();
 
@@ -820,6 +852,7 @@
 
       if (await loadUploads()) reportPortraitUploadResult(actionStatus, payload);
     } catch (error) {
+      if (revision !== familyRevision) return;
       console.error("Portrait upload failed:", error);
       setStatus(
         actionStatus,
@@ -864,6 +897,7 @@
         const uploadId = node.getAttribute("data-portrait-secure-preview-id") || "";
         try {
           const blob = await fetchProtectedUpload(uploadId, true);
+          if (!node.isConnected) return;
           const url = window.URL.createObjectURL(blob);
           previewObjectUrls.set(uploadId, url);
           node.src = url;
@@ -903,6 +937,7 @@
   }
 
   async function replacePortrait(uploadId, input) {
+    const revision = listingRevision;
     const actionStatus = document.querySelector("[data-portrait-action-status]");
     const file = input?.files?.[0];
     if (!file) return;
@@ -942,16 +977,19 @@
           body,
         },
       );
+      if (revision !== listingRevision) return;
       delete input.dataset.idempotencyKey;
       delete input.dataset.idempotencyFileSignature;
       input.value = "";
       if (await loadUploads()) reportPortraitUploadResult(actionStatus, payload, true);
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(actionStatus, error.message || "Unable to replace portrait.", "error");
     }
   }
 
   async function deletePortrait(uploadId, filename) {
+    const revision = listingRevision;
     const actionStatus = document.querySelector("[data-portrait-action-status]");
     if (!window.confirm(`Permanently delete ${filename || "this portrait"}? This cannot be undone.`)) {
       return;
@@ -959,9 +997,11 @@
     try {
       setStatus(actionStatus, "Deleting portrait...", "info");
       await app.apiRequest(`/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE" });
+      if (revision !== listingRevision) return;
       setStatus(actionStatus, "Portrait deleted.", "success");
       await loadUploads();
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(actionStatus, error.message || "Unable to delete portrait.", "error");
     }
   }
@@ -979,7 +1019,6 @@
 
     if (emptyNode) emptyNode.style.display = "none";
 
-    clearProtectedPreviews();
     listNode.innerHTML = uploads
       .map(function (upload, index) {
         const attestationsComplete = Boolean(
@@ -1055,6 +1094,7 @@
   }
 
   async function attestExistingPortrait(uploadId) {
+    const revision = listingRevision;
     const actionStatus = document.querySelector("[data-portrait-action-status]");
     const form = document.querySelector("[data-portrait-upload-form]");
     const authorityAttested = Boolean(form?.elements?.authority_attested?.checked);
@@ -1083,6 +1123,7 @@
           }),
         },
       );
+      if (revision !== listingRevision) return;
       setStatus(
         actionStatus,
         "Attestations recorded. The portrait can proceed after a clean security scan and master review.",
@@ -1090,6 +1131,7 @@
       );
       await loadUploads();
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(
         actionStatus,
         error.message || "Unable to record portrait attestations.",
@@ -1099,6 +1141,8 @@
   }
 
   async function loadUploads() {
+    resetPortraitListing();
+    const revision = listingRevision;
     const memberSelect = document.querySelector("[data-portrait-list-member]");
     const actionStatus = document.querySelector("[data-portrait-action-status]");
 
@@ -1120,10 +1164,12 @@
         { method: "GET" },
       );
 
+      if (revision !== listingRevision) return;
       renderUploads(Array.isArray(payload.uploads) ? payload.uploads : []);
       setStatus(actionStatus, "Portrait uploads loaded successfully.", "success");
       return true;
     } catch (error) {
+      if (revision !== listingRevision) return;
       console.error("Load portrait uploads failed:", error);
       setStatus(
         actionStatus,
@@ -1134,6 +1180,7 @@
   }
 
   async function downloadUpload(uploadId, originalFilename) {
+    const revision = listingRevision;
     const actionStatus = document.querySelector("[data-portrait-action-status]");
 
     if (!uploadId) {
@@ -1145,6 +1192,7 @@
       setStatus(actionStatus, "Downloading portrait...", "info");
 
       const blob = await fetchProtectedUpload(uploadId);
+      if (revision !== listingRevision) return;
       const objectUrl = window.URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = objectUrl;
@@ -1158,6 +1206,7 @@
 
       setStatus(actionStatus, "Download started.", "success");
     } catch (error) {
+      if (revision !== listingRevision) return;
       console.error("Portrait download failed:", error);
       setStatus(
         actionStatus,
@@ -1251,7 +1300,7 @@
 
       document.addEventListener("change", function (event) {
         const input = event.target.closest("[data-portrait-replacement-file]");
-        if (!input) return;
+        if (!input?.isConnected) return;
         replacePortrait(
           input.getAttribute("data-portrait-replacement-file") || "",
           input,
@@ -1259,8 +1308,12 @@
       });
       window.addEventListener("pagehide", clearProtectedPreviews);
 
+      document.querySelector("[data-portrait-list-member]")?.addEventListener("change", resetPortraitListing);
       if (familySelect) {
         familySelect.addEventListener("change", function () {
+          resetPortraitFamily();
+          const pageStatus = document.querySelector("[data-portrait-page-status]");
+          if (pageStatus) pageStatus.textContent = "Load the selected portrait record to see its subjects.";
           updateNav(currentContext, familySelect.value);
         });
       }

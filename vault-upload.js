@@ -8,21 +8,21 @@
     return;
   }
 
-  const ALLOWED_VAULT_TYPES = new Set([
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "application/pdf",
-    "audio/mpeg",
-    "audio/mp4",
-    "audio/wav",
-    "audio/x-wav",
-    "audio/webm",
-    "audio/ogg",
-    "video/mp4",
-    "video/webm",
-    "video/quicktime",
-    "video/ogg",
+  const VAULT_EXTENSIONS = new Map([
+    ["image/jpeg", ["jpg", "jpeg"]],
+    ["image/png", ["png"]],
+    ["image/webp", ["webp"]],
+    ["application/pdf", ["pdf"]],
+    ["audio/mpeg", ["mp3"]],
+    ["audio/mp4", ["m4a", "mp4"]],
+    ["audio/wav", ["wav"]],
+    ["audio/x-wav", ["wav"]],
+    ["audio/webm", ["webm"]],
+    ["audio/ogg", ["ogg"]],
+    ["video/mp4", ["mp4"]],
+    ["video/webm", ["webm"]],
+    ["video/quicktime", ["mov"]],
+    ["video/ogg", ["ogv", "ogg"]],
   ]);
 
   const ALLOWED_ASSET_TYPES = new Set([
@@ -31,7 +31,7 @@
     "private_voice_message",
     "private_video_message",
   ]);
-  const MAX_VAULT_FILE_BYTES = 25 * 1024 * 1024;
+  const MIB = 1024 * 1024;
 
   let currentFamilyId = "";
   let currentProjectId = "";
@@ -42,6 +42,8 @@
   let currentGraph = { members: [] };
   let families = [];
   let pendingVaultUploadIdempotencyKey = "";
+  let workspaceRevision = 0;
+  let listingRevision = 0;
   const previewObjectUrls = new Map();
 
   function normalizeValue(value) {
@@ -120,7 +122,10 @@
     const field = document.querySelector("[data-vault-reveal-date-field]");
     const input = field?.querySelector('input[name="reveal_at"]');
     const isScheduled = select?.value === "scheduled";
-    if (field) field.hidden = !isScheduled;
+    if (field) {
+      field.hidden = !isScheduled;
+      field.style.display = isScheduled ? "" : "none";
+    }
     if (input) input.required = isScheduled;
   }
 
@@ -222,13 +227,40 @@
     if (selected?.hidden) select.value = "private_to_owner";
   }
 
-  async function configureVaultScope(scope) {
-    if (!availableVaultScopes.includes(scope)) return;
+  // An old response must not restore a previous household's files or controls.
+  function resetVaultListing() {
+    listingRevision++;
+    clearPreviewUrls();
+    const dialog = document.querySelector("[data-vault-preview-dialog][open]");
+    if (dialog) {
+      if (typeof dialog.close === "function") dialog.close();
+      else dialog.remove();
+    }
+    document.querySelector("[data-vault-uploads-list]")?.replaceChildren();
+    const empty = document.querySelector("[data-vault-uploads-empty]");
+    if (empty) empty.style.display = "none";
+    clearStatus(document.querySelector("[data-vault-family-status]"));
     clearStatus(document.querySelector("[data-vault-replacement-status]"));
-    const requestedFamilyId = scopeRequiresFamily(scope) ? getFamilyIdFromUrl() : "";
-    currentVaultScope = scope;
+  }
+
+  function resetVaultWorkspace() {
+    workspaceRevision++;
+    resetVaultListing();
     currentFamilyId = "";
     currentGraph = { members: [] };
+    pendingVaultUploadIdempotencyKey = "";
+    document.querySelector("[data-vault-upload-form]")?.reset();
+    syncReleaseTimingFields();
+    clearStatus(document.querySelector("[data-vault-upload-status]"));
+    populateMemberSelects([]);
+  }
+
+  async function configureVaultScope(scope) {
+    if (!availableVaultScopes.includes(scope)) return;
+    const requestedFamilyId = scopeRequiresFamily(scope) ? getFamilyIdFromUrl() : "";
+    currentVaultScope = scope;
+    resetVaultWorkspace();
+    const revision = workspaceRevision;
     syncPrivacyOptions();
 
     const pageStatus = document.querySelector("[data-vault-page-status]");
@@ -239,16 +271,17 @@
     if (requiresFamily) {
       if (familySelect) familySelect.disabled = false;
       if (loadFamilyButton) loadFamilyButton.disabled = false;
-      await loadFamilies();
+      await loadFamilies(revision);
+      if (revision !== workspaceRevision) return;
       if (
         requestedFamilyId &&
         families.some(function (family) {
           return String(family._id || family.id || "") === requestedFamilyId;
         })
       ) {
-        currentFamilyId = requestedFamilyId;
         if (familySelect) familySelect.value = requestedFamilyId;
         await loadFamilyGraph(requestedFamilyId);
+        if (revision !== workspaceRevision) return;
       }
       if (pageStatus) {
         pageStatus.textContent = currentFamilyId
@@ -296,6 +329,9 @@
             : currentVaultScope === "linked_family"
               ? '<option value="">Linked-family level file — member optional</option>'
               : '<option value="">Household-level file — member optional</option>';
+      if (select.hasAttribute("data-vault-list-member")) {
+        select.options[0].textContent = "All files in this Vault";
+      }
       members.forEach(function (member) {
         const id = String(member._id || member.id || "").trim();
         const firstName = String(member.first_name || "").trim();
@@ -306,11 +342,14 @@
         option.textContent = display;
         select.appendChild(option);
       });
-      if (current) select.value = current;
+      if (current && Array.from(select.options).some((option) => option.value === current)) {
+        select.value = current;
+      }
     });
   }
 
   async function loadFamilyGraph(familyId) {
+    const revision = workspaceRevision;
     const familyStatus = document.querySelector("[data-vault-family-status]");
     const pageStatus = document.querySelector("[data-vault-page-status]");
 
@@ -327,6 +366,8 @@
         { method: "GET" },
       );
 
+      if (revision !== workspaceRevision) return;
+      currentFamilyId = familyId;
       currentGraph = graph || { members: [] };
       const members = Array.isArray(currentGraph.members)
         ? currentGraph.members
@@ -344,16 +385,19 @@
           "Vault workspace ready. Select a member and upload a vault file.";
       }
     } catch (error) {
+      if (revision !== workspaceRevision) return;
+      currentFamilyId = "";
       setStatus(familyStatus, error.message || "Unable to load family record.", "error");
     }
   }
 
-  async function loadFamilies() {
+  async function loadFamilies(revision) {
     const familySelect = document.querySelector("[data-vault-family-select]");
     const pageStatus = document.querySelector("[data-vault-page-status]");
 
     try {
       const payload = await app.apiRequest("/families/", { method: "GET" });
+      if (revision !== workspaceRevision) return;
       families = Array.isArray(payload)
         ? payload
         : Array.isArray(payload?.families)
@@ -382,6 +426,8 @@
           "Select a family record and load it to begin uploading vault files.";
       }
     } catch (error) {
+      if (revision !== workspaceRevision) return;
+      families = [];
       if (pageStatus) {
         pageStatus.textContent =
           "Unable to load family records. Please try refreshing.";
@@ -492,22 +538,29 @@
     }
   }
 
-  function validateVaultFile(file) {
-    if (!file) return "Please select a file to upload.";
-    const contentType = normalizeValue(file.type);
-    if (!ALLOWED_VAULT_TYPES.has(contentType)) {
-      return "Unsupported file type. Allowed: MP3, M4A, WAV, WebM, OGG, MP4, MOV.";
-    }
-    if (Number(file.size || 0) > MAX_VAULT_FILE_BYTES) {
-      return "Vault files must be 25MB or smaller.";
-    }
-    return null;
+  function replacementAssetType(upload) {
+    const type = normalizeValue(upload.asset_type);
+    if (ALLOWED_ASSET_TYPES.has(type)) return type;
+    if (type === "document") return "vault_document";
+    if (["photo", "group_photo", "portrait_photo"].includes(type)) return "vault_photo";
+    // Older records can lack an asset type. Use the saved file's media type.
+    const mime = normalizeValue(upload.content_type);
+    if (mime.startsWith("image/")) return "vault_photo";
+    if (mime === "application/pdf") return "vault_document";
+    if (mime.startsWith("audio/")) return "private_voice_message";
+    if (mime.startsWith("video/")) return "private_video_message";
+    return "";
   }
 
   function validateVaultAssetFile(assetType, file) {
-    const generalError = validateVaultFile(file);
-    if (generalError) return generalError;
+    if (!file) return "Please select a file to upload.";
+    if (!ALLOWED_ASSET_TYPES.has(assetType)) return "Unable to confirm the Vault file type.";
+    if (!file.size) return "The selected file is empty.";
     const contentType = normalizeValue(file.type);
+    const extensions = VAULT_EXTENSIONS.get(contentType);
+    if (!extensions) return "Choose a supported photo, PDF, audio or video file.";
+    const extension = normalizeValue(file.name).match(/\.([^.]+)$/)?.[1];
+    if (!extensions.includes(extension)) return "The filename extension does not match the file type.";
     if (assetType === "vault_photo" && !contentType.startsWith("image/")) {
       return "Protected photos must be JPG, PNG, or WEBP images.";
     }
@@ -524,6 +577,9 @@
     if (assetType === "private_video_message" && !contentType.startsWith("video/")) {
       return "Video messages must use one of the supported video formats.";
     }
+    // Match the API's per-asset limits. A document can itself be an image.
+    const limit = assetType === "vault_photo" ? 10 : 25;
+    if (file.size > limit * MIB) return `Choose a file of ${limit} MiB or smaller.`;
     return null;
   }
 
@@ -600,6 +656,7 @@
         if (!uploadId) return;
         try {
           const blob = await fetchProtectedUpload(uploadId, true);
+          if (!node.isConnected) return;
           releasePreviewUrl(`inline:${uploadId}`);
           const objectUrl = window.URL.createObjectURL(blob);
           previewObjectUrls.set(`inline:${uploadId}`, objectUrl);
@@ -652,10 +709,12 @@
   }
 
   async function previewUpload(uploadId, filename, contentType) {
+    const revision = listingRevision;
     const statusNode = document.querySelector("[data-vault-family-status]");
     try {
       setStatus(statusNode, "Opening protected preview...", "info");
       const blob = await fetchProtectedUpload(uploadId, true);
+      if (revision !== listingRevision) return;
       releasePreviewUrl("dialog");
       const objectUrl = window.URL.createObjectURL(blob);
       previewObjectUrls.set("dialog", objectUrl);
@@ -690,6 +749,7 @@
       else dialog.setAttribute("open", "");
       setStatus(statusNode, "Protected preview opened.", "success");
     } catch (error) {
+      if (revision !== listingRevision) return;
       releasePreviewUrl("dialog");
       setStatus(statusNode, error.message || "Preview failed.", "error");
     }
@@ -733,6 +793,7 @@
     const emptyNode = document.querySelector("[data-vault-uploads-empty]");
     if (!listNode) return;
 
+    clearPreviewUrls();
     if (!Array.isArray(uploads) || !uploads.length) {
       listNode.innerHTML = "";
       if (emptyNode) emptyNode.style.display = "block";
@@ -740,8 +801,6 @@
     }
 
     if (emptyNode) emptyNode.style.display = "none";
-
-    clearPreviewUrls();
 
     listNode.innerHTML = uploads
       .map(function (upload, index) {
@@ -850,6 +909,7 @@
               hidden
               type="file"
               data-replacement-file-for="${escapeHtml(uploadId)}"
+              data-replacement-asset-type="${escapeHtml(replacementAssetType(upload))}"
               data-replacement-privacy="${escapeHtml(privacy)}"
               data-replacement-scope="${escapeHtml(uploadVaultScope)}"
               accept=".jpg,.jpeg,.png,.webp,.pdf,.mp3,.m4a,.wav,.webm,.ogg,.mp4,.mov,.ogv,image/jpeg,image/png,image/webp,application/pdf,audio/mpeg,audio/mp4,audio/wav,audio/webm,audio/ogg,audio/x-wav,video/mp4,video/webm,video/quicktime,video/ogg"
@@ -867,7 +927,7 @@
     const familyStatus = document.querySelector("[data-vault-family-status]");
 
     const memberId = String(memberSelect ? memberSelect.value : "").trim();
-    if (!currentFamilyId && !currentProjectId) {
+    if (scopeRequiresFamily(currentVaultScope) ? !currentFamilyId : !currentProjectId) {
       setStatus(
         familyStatus,
         "Load an active Vault workspace before loading files.",
@@ -876,6 +936,7 @@
       return;
     }
 
+    const revision = ++listingRevision;
     try {
       setStatus(familyStatus, "Loading vault files...", "info");
 
@@ -887,6 +948,7 @@
         query.set("include_linked_families", "true");
       }
       const payload = await app.apiRequest(`${endpoint}?${query.toString()}`, { method: "GET" });
+      if (revision !== listingRevision) return;
       const records = Array.isArray(payload.items)
         ? payload.items
         : Array.isArray(payload.uploads)
@@ -901,6 +963,7 @@
       );
       setStatus(familyStatus, "Vault files loaded successfully.", "success");
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(
         familyStatus,
         error.message || "Unable to load vault files.",
@@ -917,10 +980,11 @@
   }
 
   async function replaceUpload(uploadId, fileInput) {
+    const revision = listingRevision;
     const statusNode = document.querySelector("[data-vault-replacement-status]");
     const file = fileInput?.files?.[0];
     if (!file) return;
-    const fileError = validateVaultFile(file);
+    const fileError = validateVaultAssetFile(fileInput.dataset.replacementAssetType, file);
     if (fileError) {
       setStatus(statusNode, fileError, "error");
       fileInput.value = "";
@@ -973,17 +1037,20 @@
           body,
         },
       );
+      if (revision !== listingRevision) return;
       reportVaultResult(statusNode, payload, true);
       delete fileInput.dataset.idempotencyKey;
       delete fileInput.dataset.idempotencyFileSignature;
       fileInput.value = "";
       await loadUploads();
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(statusNode, error.message || "Unable to replace this Vault file.", "error");
     }
   }
 
   async function deleteUpload(uploadId, filename) {
+    const revision = listingRevision;
     const statusNode = document.querySelector("[data-vault-family-status]");
     const confirmed = window.confirm(
       `Permanently delete ${filename || "this Vault file"}? This removes the selected version from private storage and cannot be undone.`,
@@ -994,14 +1061,17 @@
       await app.apiRequest(`/uploads/${encodeURIComponent(uploadId)}`, {
         method: "DELETE",
       });
+      if (revision !== listingRevision) return;
       setStatus(statusNode, "Vault file deleted and removed from the list.", "success");
       await loadUploads();
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(statusNode, error.message || "Unable to delete this Vault file.", "error");
     }
   }
 
   async function saveUploadPrivacy(uploadId, card) {
+    const revision = listingRevision;
     const statusNode = document.querySelector("[data-vault-family-status]");
     const select = card?.querySelector("[data-vault-privacy-upload-id]");
     if (!select?.value) return;
@@ -1017,14 +1087,17 @@
           share_with_linked_families: privacy === "linked_family_shared",
         }),
       });
+      if (revision !== listingRevision) return;
       setStatus(statusNode, "File privacy updated.", "success");
       await loadUploads();
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(statusNode, error.message || "Unable to update file privacy.", "error");
     }
   }
 
   async function showVersionHistory(uploadId) {
+    const revision = listingRevision;
     const statusNode = document.querySelector("[data-vault-family-status]");
     try {
       setStatus(statusNode, "Loading version history...", "info");
@@ -1036,6 +1109,7 @@
         `/uploads/${encodeURIComponent(uploadId)}/versions${query.size ? `?${query.toString()}` : ""}`,
         { method: "GET" },
       );
+      if (revision !== listingRevision) return;
       const versions = Array.isArray(payload.versions) ? payload.versions : [];
       const dialog = ensurePreviewDialog();
       const title = dialog.querySelector("[data-vault-preview-title]");
@@ -1059,6 +1133,7 @@
       else dialog.setAttribute("open", "");
       setStatus(statusNode, "Version history loaded.", "success");
     } catch (error) {
+      if (revision !== listingRevision) return;
       setStatus(statusNode, error.message || "Unable to load version history.", "error");
     }
   }
@@ -1115,8 +1190,10 @@
       const filename = btn.getAttribute("data-download-upload-name") || "download";
       if (!uploadId) return;
 
+      const revision = listingRevision;
       try {
         const blob = await fetchProtectedUpload(uploadId);
+        if (revision !== listingRevision) return;
         const objectUrl = window.URL.createObjectURL(blob);
         const downloadLink = document.createElement("a");
         downloadLink.href = objectUrl;
@@ -1129,6 +1206,7 @@
           window.URL.revokeObjectURL(objectUrl);
         }, 1000);
       } catch (error) {
+        if (revision !== listingRevision) return;
         const statusNode = document.querySelector("[data-vault-family-status]");
         if (statusNode) {
           setStatus(
@@ -1142,7 +1220,7 @@
 
     document.addEventListener("change", async function (event) {
       const input = event.target.closest("[data-replacement-file-for]");
-      if (!input) return;
+      if (!input?.isConnected) return;
       await replaceUpload(
         input.getAttribute("data-replacement-file-for") || "",
         input,
@@ -1173,9 +1251,16 @@
       scopeSelect.addEventListener("change", async function () {
         await configureVaultScope(String(scopeSelect.value || ""));
         applyMaintenanceAccess(currentContext);
-        renderUploads([]);
       });
     }
+
+    document.querySelector("[data-vault-list-member]")?.addEventListener("change", resetVaultListing);
+    familySelect?.addEventListener("change", function () {
+      resetVaultWorkspace();
+      setFamilyIdInUrl("");
+      setStatus(document.querySelector("[data-vault-page-status]"),
+        "Load the selected family record before uploading or viewing its files.", "info");
+    });
 
     if (loadFamilyBtn) {
       loadFamilyBtn.addEventListener("click", async function () {
@@ -1190,7 +1275,6 @@
           return;
         }
         clearStatus(document.querySelector("[data-vault-replacement-status]"));
-        currentFamilyId = familyId;
         setFamilyIdInUrl(familyId);
         await loadFamilyGraph(familyId);
       });
@@ -1279,6 +1363,7 @@
           return;
         }
 
+        const revision = workspaceRevision;
         const submitBtn = uploadForm.querySelector("[data-vault-upload-submit]");
         if (submitBtn) submitBtn.disabled = true;
 
@@ -1307,9 +1392,11 @@
             headers: { "Idempotency-Key": pendingVaultUploadIdempotencyKey },
             body: formData,
           });
+          if (revision !== workspaceRevision) return;
           reportVaultResult(uploadStatus, payload);
           pendingVaultUploadIdempotencyKey = "";
           uploadForm.reset();
+          syncReleaseTimingFields();
           populateMemberSelects(
             Array.isArray(currentGraph.members) ? currentGraph.members : [],
           );
@@ -1317,9 +1404,10 @@
           if (listMember) listMember.value = memberId;
           await loadUploads();
         } catch (error) {
+          if (revision !== workspaceRevision) return;
           setStatus(uploadStatus, error.message || "Upload failed. Please try again.", "error");
         } finally {
-          if (submitBtn) submitBtn.disabled = false;
+          if (submitBtn) submitBtn.disabled = maintenanceReadOnly;
         }
       });
     }
