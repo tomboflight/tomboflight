@@ -1270,6 +1270,64 @@ class UploadLifecycleSecurityTests(unittest.TestCase):
     def test_quarantined_vault_create_uses_security_status_as_top_level_message(self):
         self._check_quarantined_vault_result(replayed=False)
 
+    def test_vault_retry_after_last_upload_slot(self):
+        self._check_vault_retry_at_capacity("uploads")
+
+    def test_vault_retry_after_last_storage_byte(self):
+        self._check_vault_retry_at_capacity("vault_storage_bytes")
+
+    def _check_vault_retry_at_capacity(self, limit):
+        context = workspace_context()
+        context["resolved_entitlements"].update(max_uploads=100, max_storage_gb=50)
+        payload = b"%PDF-1.7\nlast document"
+        count = 99 if limit == "uploads" else 1
+        used = (50 * 1024**3 - len(payload)) if limit == "vault_storage_bytes" else 0
+        db = FakeDatabase({"uploaded_files": [
+            {"_id": str(i), "project_id": "project-1"} for i in range(count)
+        ]})
+        files = db["uploaded_files"]
+        files.aggregate = lambda _: [{"total": used + sum(d.get("size_bytes", 0) for d in files.documents)}]
+
+        def store(**kwargs):
+            record = private_upload_record(
+                asset_type="vault_document", size_bytes=len(payload),
+                idempotency_key_hash=kwargs["idempotency_key_hash"],
+                idempotency_fingerprint=kwargs["idempotency_fingerprint"],
+            )
+            files.insert_one(record)
+            return record
+
+        def submit(key, data=payload):
+            return asyncio.run(upload_routes.upload_private_media(
+                project_id="project-1", family_id="family-1", member_id="member-1",
+                asset_type="vault_document", privacy_scope="private_to_owner",
+                vault_scope="household", consent_attested=True, authority_attested=True,
+                file=upload_file(filename="last.pdf", content_type="application/pdf", payload=data),
+                idempotency_key=key, current_user={"id": "owner-1"},
+            ))
+
+        with (
+            patch.object(upload_routes, "get_database", return_value=db),
+            patch.object(upload_routes, "require_workspace_capability", return_value=context),
+            patch.object(upload_routes, "store_private_media_upload", AsyncMock(side_effect=store)) as save,
+            patch.object(upload_routes, "_ensure_upload_vault_linkage", side_effect=lambda **kw: kw["upload_record"]),
+        ):
+            first = submit("last-upload")
+            replay = submit("last-upload")
+            self.assertTrue(replay["idempotency_replayed"])
+            self.assertEqual(first["upload"]["id"], replay["upload"]["id"])
+            for key in ("another-key", None):
+                with self.assertRaises(HTTPException) as exc:
+                    submit(key)
+                self.assertEqual(exc.exception.status_code, 409)
+                self.assertIn(limit, exc.exception.detail)
+            with self.assertRaises(HTTPException) as exc:
+                submit("last-upload", payload + b"changed")
+            self.assertEqual(exc.exception.status_code, 409)
+            self.assertIn("different upload", exc.exception.detail)
+        save.assert_awaited_once()
+        self.assertEqual(len(db["upload_idempotency_keys"].insert_calls), 1)
+
     def test_quarantined_vault_replay_never_links_or_stores_again(self):
         self._check_quarantined_vault_result(replayed=True)
 

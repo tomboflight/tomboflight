@@ -9,7 +9,7 @@ import secrets
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 from urllib.parse import quote
 
 from bson import ObjectId
@@ -2919,11 +2919,14 @@ def _begin_upload_idempotency(
     current_user: dict[str, Any],
     upload: UploadFile,
     fields: dict[str, Any],
+    check_new_upload: Callable[[], None] | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
     """Reserve one retry key using Mongo's inherently unique ``_id`` field."""
 
     normalized_key = _normalize_idempotency_key(idempotency_key)
     if not normalized_key:
+        if check_new_upload is not None:
+            check_new_upload()
         return "", "", None
     user_id = _current_user_id(current_user)
     key_hash = hashlib.sha256(
@@ -2950,6 +2953,8 @@ def _begin_upload_idempotency(
             )
         return key_hash, fingerprint_hash, existing_upload
 
+    if check_new_upload is not None:
+        check_new_upload()
     collection = db["upload_idempotency_keys"]
     reservation = {
         "_id": f"upload_idem_{key_hash}",
@@ -3995,12 +4000,14 @@ async def upload_private_media(
                 detail="An accepted household link is required for linked-family Vault uploads.",
             )
 
-    _enforce_workspace_upload_limit(context, db=db)
-    _enforce_workspace_storage_limit(
-        context=context,
-        db=db,
-        incoming_size_bytes=_upload_size_bytes(file),
-    )
+    def check_vault_capacity() -> None:
+        # A matching retry reuses the existing file without consuming more capacity.
+        _enforce_workspace_upload_limit(context, db=db)
+        _enforce_workspace_storage_limit(
+            context=context,
+            db=db,
+            incoming_size_bytes=_upload_size_bytes(file),
+        )
 
     actual_project_id = _normalize_value((context.get("project") or {}).get("_id"))
     normalized_vault_item_id = vault_item_id if isinstance(vault_item_id, str) else ""
@@ -4008,6 +4015,7 @@ async def upload_private_media(
         db=db,
         idempotency_key=idempotency_key,
         operation="private_vault_create",
+        check_new_upload=check_vault_capacity,
         current_user=current_user,
         upload=file,
         fields={
