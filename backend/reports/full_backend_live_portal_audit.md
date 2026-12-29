@@ -4,7 +4,9 @@
 **Audit Date:** 2026-05-11  
 **Branch Audited:** `copilot/auditfull-backend-live-portal-integrity`  
 **Auditor:** Copilot Coding Agent (Automated + Static Analysis)  
-**Primary Customer:** Larry Robinson — `larrycr27@gmail.com` — Legacy Plus  
+**Scope**  Legacy Plus, household workspace
+
+> This historical report describes the code and mocked tests from May 2026. All account examples below are synthetic. The review did not establish production availability, account health or actual file retrieval.
 **Severity:** CRITICAL — Production customer portal access failures
 
 ---
@@ -15,7 +17,7 @@
 |---|---|
 | Is the backend healthy? | ✅ **PASS** — All Python compiles cleanly, all backend service logic audited statically |
 | Is deployment current? | ⚠️ **UNVERIFIABLE** — Runner environment has no outbound internet; live site checks blocked |
-| Is Larry's Legacy Plus workspace resolving? | ✅ **PASS** — Full workspace context snapshot tested and passing (83 tests pass) |
+| Does the mocked Legacy Plus workspace resolve? | ✅ **PASS** — Full workspace context snapshot tested and passing (83 tests pass) |
 | Are customer pages package-gated incorrectly? | ✅ **PASS** — Entitlement guards are correct; Legacy Plus entitled to all expected features |
 | Are failures frontend/backend/data/deployment/Stripe? | ⚠️ **DEPLOYMENT/LIVE-ONLY** — Static code is correct; live verification requires credentials |
 
@@ -28,7 +30,7 @@
 - Portal routing: `portal-help.html`, `portal-review.html`, `portal-upgrade.html` are **all internal portal pages** — no external routing to `faq.html`, `how-it-works.html`, or `index.html#pricing`.
 - Moreland homepage: **correct graph copy** — required names present, excluded names (`Zara Carter`, `Camille Benton`, `Micah Benton + Zara Benton`) absent.
 - Admin controls: **segregated from customer pages** — `admin-control-center.js` is only referenced by `dashboard-admin.js`, not by customer-facing `dashboard.html`.
-- Live endpoint verification: **BLOCKED** — runner environment cannot reach `tomboflight-api.onrender.com` or `www.tomboflight.com`. Live-login QA with Larry's credentials remains required.
+- Live endpoint verification: **BLOCKED** — runner environment cannot reach `tomboflight-api.onrender.com` or `www.tomboflight.com`. Live-login QA with the customer's credentials remains required.
 
 ---
 
@@ -91,44 +93,44 @@ curl -I "https://www.tomboflight.com/portal-upgrade.html?target_package=family_e
 
 ---
 
-## 3. Larry Workspace Integrity
+## 3. Household Workspace Integrity
 
 ### 3.1 Expected User State
 
 | Field | Expected Value |
 |---|---|
-| Email | `larrycr27@gmail.com` |
+| Email | `owner@example.test` |
 | Role | `customer` |
 | Package | `legacy_plus` — Legacy Plus |
 | Lane | `household` |
-| Project ID | `69c0402387082765345cff8c` |
-| Family Root ID | `69bf98b54c5cb5a4236446dd` |
-| Household ID | `69c0402387082765345cff8b` |
-| Intake Submission ID | `69bf55189e86117b345ec516` |
+| Project ID | `000000001111111111111111` |
+| Family Root ID | `000000002222222222222222` |
+| Household ID | `000000003333333333333333` |
+| Intake Submission ID | `000000004444444444444444` |
 
 ### 3.2 Workspace Context Snapshot — Static Test Result
 
-The `test_larry_legacy_plus_workspace_context_snapshot` test in `backend/tests/test_pr465_hotfix_backend_portal_audit.py` verifies the exact workspace context shape for Larry's account using mocked data:
+The `test_synthetic_legacy_plus_workspace_context_snapshot` test in `backend/tests/test_pr465_hotfix_backend_portal_audit.py` verifies the exact workspace context shape for the customer account using mocked data:
 
 ```
 RESULT: PASS ✅
 ```
 
-**Expected `/users/me/workspace-context` response for Larry:**
+**Expected `/users/me/workspace-context` response for the customer:**
 
 ```json
 {
   "status": "active",
   "blocking_reason": null,
   "user": {
-    "id": "larry-user-id",
-    "email": "larrycr27@gmail.com",
+    "id": "synthetic-owner",
+    "email": "owner@example.test",
     "role": "customer"
   },
   "workspace": {
-    "project_id": "69c0402387082765345cff8c",
-    "family_id": "69bf98b54c5cb5a4236446dd",
-    "household_id": "69c0402387082765345cff8b",
+    "project_id": "000000001111111111111111",
+    "family_id": "000000002222222222222222",
+    "household_id": "000000003333333333333333",
     "lane": "household"
   },
   "package": {
@@ -195,12 +197,11 @@ From `backend/app/core/package_catalog.py` (lines 395–440):
 A read-only dry-run audit script has been created at:  
 `backend/scripts/audit_larry_workspace_integrity.py`
 
-This script audits all relevant MongoDB collections for Larry's account integrity. **It does not write any data.** See script for full details.
+The read-only script uses an explicit target and checks metadata. In a private environment with read-only database access, supply `MONGO_URI`, `MONGO_DB_NAME` and `WORKSPACE_AUDIT_TARGET_JSON` using the schema in the script's docstring. Keep these inputs outside the repository, shell command line and CI logs.
 
-> **IMPORTANT:** The script requires a live MongoDB connection via `MONGO_URI` environment variable. It cannot be run in the CI environment. Run from an environment with database access:
-> ```bash
-> MONGO_URI="mongodb+srv://..." PYTHONPATH=backend python backend/scripts/audit_larry_workspace_integrity.py
-> ```
+```bash
+PYTHONPATH=backend python backend/scripts/audit_larry_workspace_integrity.py
+```
 
 ---
 
@@ -281,7 +282,7 @@ This script audits all relevant MongoDB collections for Larry's account integrit
 | `/billing/portal-session` | `backend/app/routes/billing.py:115-121` | ✅ PASS | Returns `stripe_portal_not_configured` if config missing |
 | Backend service | `billing_service.py:238,253,303,315` | ✅ PASS | Creates customer on setup intent, throws typed errors |
 
-**Billing risk for Larry:** If Larry has no Stripe customer ID, `/billing/overview` will return `billing_profile_missing`. The frontend `billing.js` handles this with a specific (not generic) message at line 55. The `billing.billing.blocking_reason` field in workspace context is only informational and **does not block tree/link/member pages**.
+**Billing risk for the customer:** If the customer has no Stripe customer ID, `/billing/overview` will return `billing_profile_missing`. The frontend `billing.js` handles this with a specific (not generic) message at line 55. The `billing.billing.blocking_reason` field in workspace context is only informational and **does not block tree/link/member pages**.
 
 ### 4.8 Portal Help / Review / Upgrade
 
@@ -318,7 +319,7 @@ All entitlement guards and page logic are correctly implemented in the static co
 | Route | Expected HTTP | Frontend Message if Failing | Likely Cause | Responsible File/Function |
 |---|---|---|---|---|
 | `/users/me/workspace-context` | 200 | Dashboard shows "blocked" or loading spinner forever | No active project in DB for user | `workspace_access_service.py: build_workspace_context_snapshot` → `blocking_reason: no_active_project` |
-| `/billing/overview` | 200 with `billing_profile_missing` | "Stripe billing account has not been set up" | Larry has no Stripe customer ID | `billing_service.py: get_billing_overview` line 238 |
+| `/billing/overview` | 200 with `billing_profile_missing` | "Stripe billing account has not been set up" | The customer has no Stripe customer ID | `billing_service.py: get_billing_overview` line 238 |
 | `/billing/portal-session` | 422 | "Billing portal is not configured yet." | Stripe portal not configured in Render env | `billing_service.py: create_billing_portal_session_for_user` line 456 |
 | `/users/me/workspace-context` | 200 with `blocking_reason: no_paid_order` | Workspace context shows "blocked" | Order document missing `status: paid` or wrong `project_id` | `workspace_access_service.py: _get_paid_package_order_for_project` |
 | `/workspace-access/{project_id}/members` | 403 | "Members & Access is not included" | `can_build_household` resolved as false | `workspace_access.py: _assert_household_management_enabled` line 72 |
@@ -328,7 +329,7 @@ All entitlement guards and page logic are correctly implemented in the static co
 
 | Previously Reported Issue | Current Code Status | Recommended Next Step |
 |---|---|---|
-| Link Keys "not included" | ✅ Code is correct — fires only when NOT Legacy Plus | Verify live workspace context resolves `can_use_link_keys: true` for Larry |
+| Link Keys "not included" | ✅ Code is correct — fires only when NOT Legacy Plus | Verify live workspace context resolves `can_use_link_keys: true` for the customer |
 | Members & Access "not included" | ✅ Code is correct — fires only when `can_build_household: false` | Verify live workspace context resolves `can_build_household: true` |
 | Family Tree package-denied | ✅ Code is correct — guard fires only for non-entitled packages | Verify live project_entitlements record has `can_build_family_tree: true` |
 | Family Tree renderer fallback | ✅ Fallback is implemented and non-breaking | Backend tree renderer health is live-only; check Render logs |
@@ -348,10 +349,10 @@ Based on static analysis, **all portal logic, entitlement guards, and package de
 
 ### 6.2 Production Data Repair — Dry-Run Only
 
-If live testing reveals that Larry's workspace context returns a blocking reason (e.g., `no_active_project`, `no_paid_order`, `missing_active_entitlement`), the dry-run audit script at `backend/scripts/audit_larry_workspace_integrity.py` must be run first to identify the exact database gap before any repair is applied.
+If live testing reveals that the customer's workspace context returns a blocking reason (e.g., `no_active_project`, `no_paid_order`, `missing_active_entitlement`), the dry-run audit script at `backend/scripts/audit_larry_workspace_integrity.py` must be run first to identify the exact database gap before any repair is applied.
 
 **Required pre-repair steps:**
-1. Run `backend/scripts/audit_larry_workspace_integrity.py` with `MONGO_URI` set
+1. Run `backend/scripts/audit_larry_workspace_integrity.py` with the private settings in §3.4
 2. Review the PASS/FAIL/WARNING table output
 3. For any FAIL with suggested data repair, draft a repair script as a separate PR
 4. Dry-run the repair script with `DRY_RUN=true` flag before any writes
@@ -473,7 +474,7 @@ backend/tests/test_pr465_hotfix_backend_portal_audit.py:446: self.assertNotIn("M
 ```
 BLOCKED — DNS resolution fails for all external domains in runner environment.
 All live checks (curl, Playwright) must be run from a network-connected environment.
-Live-login QA for Larry Robinson remains required.
+Live-login QA for the customer remains required.
 ```
 
 ### 8.7 Coverage of 16 Required Items
@@ -481,7 +482,7 @@ Live-login QA for Larry Robinson remains required.
 | # | Required Coverage Point | Test | Status |
 |---|---|---|---|
 | 1 | Legacy Plus frontend/backend package parity | `test_frontend_backend_package_profile_parity` | ✅ PASS |
-| 2 | Legacy Plus workspace context active | `test_larry_legacy_plus_workspace_context_snapshot` | ✅ PASS |
+| 2 | Legacy Plus workspace context active | `test_synthetic_legacy_plus_workspace_context_snapshot` | ✅ PASS |
 | 3 | Entitlement repair is idempotent and scoped | `test_entitlement_repair_idempotent` | ✅ PASS |
 | 4 | Foreign project id not repaired | `test_workspace_context_blocks_foreign_project_id` | ✅ PASS |
 | 5 | Link Keys allowed for Legacy Plus | `test_frontend_backend_package_profile_parity` (can_use_link_keys) | ✅ PASS |
@@ -505,16 +506,16 @@ The following items **cannot be resolved from the CI/automated audit environment
 
 | # | Item | Required Access | Action |
 |---|---|---|---|
-| 1 | Verify `/users/me/workspace-context` returns `status: active` for Larry in production | Larry's credentials or admin token | Log into portal as Larry; open browser DevTools > Network; inspect workspace-context response |
+| 1 | Verify `/users/me/workspace-context` returns `status: active` for the customer in production | An authorized customer session | Open the portal and inspect the workspace context response in the browser network panel |
 | 2 | Verify backend health/readiness (`/health`, `/health/live`, `/health/ready`) | Network access to `tomboflight-api.onrender.com` | Run: `curl -i https://tomboflight-api.onrender.com/health` |
 | 3 | Verify Render backend deployment matches current main | Render dashboard access | Check Render deploy logs; compare deploy SHA to GitHub main |
 | 4 | Verify GitHub Pages / Cloudflare is not serving stale content | Cloudflare dashboard or DNS provider | Check response `Last-Modified` and `Cache-Control` headers; purge Cloudflare cache if stale |
-| 5 | Verify Larry's `project_entitlements` record in MongoDB has `status: active` | MongoDB Atlas or admin connection string | Run `audit_larry_workspace_integrity.py` with live `MONGO_URI` |
-| 6 | Verify Larry's `orders` record exists with `status: paid` and correct `package_code: legacy_plus` | MongoDB Atlas or admin connection string | Run `audit_larry_workspace_integrity.py` with live `MONGO_URI` |
-| 7 | Verify Stripe customer ID exists for Larry (for billing page) | Stripe Dashboard or MongoDB | Check `billing_customer_id` field on user document in MongoDB; check Stripe customers list |
+| 5 | Verify the customer's `project_entitlements` record in MongoDB has `status: active` | MongoDB Atlas or admin connection string | Run `audit_larry_workspace_integrity.py` with the private settings in §3.4 |
+| 6 | Verify the customer's `orders` record exists with `status: paid` and correct `package_code: legacy_plus` | MongoDB Atlas or admin connection string | Run `audit_larry_workspace_integrity.py` with the private settings in §3.4 |
+| 7 | Verify Stripe customer ID exists for the customer (for billing page) | Stripe Dashboard or MongoDB | Check `billing_customer_id` field on user document in MongoDB; check Stripe customers list |
 | 8 | Verify tree renderer service availability | Render backend logs | Check Render service logs for tree renderer errors |
-| 9 | Browser QA: Dashboard loads Legacy Plus package for Larry | Larry's browser session | Log in as Larry; verify dashboard shows correct package name and all feature tiles enabled |
-| 10 | Browser QA: All 8 portal feature pages load without denial | Larry's browser session | Manually visit each portal page; confirm no "not included" banners |
+| 9 | Browser QA: Dashboard loads Legacy Plus package for the customer | An authorized customer session | Use the authorized customer session; verify dashboard shows correct package name and all feature tiles enabled |
+| 10 | Browser QA: All 8 portal feature pages load without denial | An authorized customer session | Manually visit each portal page; confirm no "not included" banners |
 
 ---
 

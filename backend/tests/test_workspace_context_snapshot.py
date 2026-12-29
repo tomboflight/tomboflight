@@ -52,8 +52,8 @@ class WorkspaceContextRouteTests(unittest.TestCase):
 
 class WorkspaceEntitlementRepairTests(unittest.TestCase):
     def test_entitlement_map_attempts_repair_for_paid_package_mismatch(self):
-        project = {"_id": "69c0402387082765345cff8c"}
-        current_user = {"id": "user-1", "email": "larrycr27@gmail.com"}
+        project = {"_id": "000000000000000000000101"}
+        current_user = {"id": "user-1", "email": "billing-owner@example.com"}
         strict_result = {
             "package_code": "legacy_plus",
             "package_lane": "household",
@@ -98,7 +98,7 @@ class WorkspaceEntitlementRepairTests(unittest.TestCase):
         repair_mock.assert_called_once()
 
     def test_governed_grant_does_not_require_paid_order_repair(self):
-        project = {"_id": "69c0402387082765345cff8c"}
+        project = {"_id": "000000000000000000000101"}
         current_user = {"id": "user-1", "email": "customer@example.com"}
         grant_result = {
             "package_code": "family_estate_concierge",

@@ -4,6 +4,8 @@ from unittest.mock import patch
 from app.services import link_key_service, package_acquisition_service
 from app.services.package_acquisition_service import ProjectAcquisitionError
 
+PROJECT_ID = "000000000000000000000101"
+
 
 class VerifiedPackageAcquisitionTests(unittest.TestCase):
     def _entitlement(self, code="family_estate_concierge", lane="network"):
@@ -39,7 +41,7 @@ class VerifiedPackageAcquisitionTests(unittest.TestCase):
             ),
         ):
             result = package_acquisition_service.resolve_verified_project_acquisition(
-                "69c0402387082765345cff8c"
+                PROJECT_ID
             )
 
         self.assertEqual(result["acquisition_source"], "paid_order")
@@ -74,7 +76,7 @@ class VerifiedPackageAcquisitionTests(unittest.TestCase):
             ),
         ):
             result = package_acquisition_service.resolve_verified_project_acquisition(
-                "69c0402387082765345cff8c"
+                PROJECT_ID
             )
 
         self.assertEqual(result["acquisition_source"], "governed_grant")
@@ -106,7 +108,7 @@ class VerifiedPackageAcquisitionTests(unittest.TestCase):
         ):
             with self.assertRaises(ProjectAcquisitionError) as captured:
                 package_acquisition_service.resolve_verified_project_acquisition(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
 
         self.assertEqual(captured.exception.reason, "missing_acquisition_source")
@@ -122,7 +124,7 @@ class VerifiedPackageAcquisitionTests(unittest.TestCase):
         ):
             with self.assertRaises(ProjectAcquisitionError) as captured:
                 package_acquisition_service.resolve_verified_project_acquisition(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
 
         self.assertEqual(captured.exception.reason, "missing_active_entitlement")
@@ -153,7 +155,7 @@ class VerifiedPackageAcquisitionTests(unittest.TestCase):
         ):
             with self.assertRaises(ProjectAcquisitionError) as captured:
                 package_acquisition_service.resolve_verified_project_acquisition(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
 
         self.assertEqual(captured.exception.reason, "package_code_mismatch")
@@ -184,7 +186,7 @@ class VerifiedPackageAcquisitionTests(unittest.TestCase):
         ):
             with self.assertRaises(ProjectAcquisitionError) as captured:
                 package_acquisition_service.resolve_verified_project_acquisition(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
 
         self.assertEqual(captured.exception.reason, "entitlement_lane_mismatch")
@@ -201,7 +203,7 @@ class LinkKeyVerifiedAcquisitionTests(unittest.TestCase):
             ),
         ):
             allowed = link_key_service._project_has_access_signal(
-                "69c0402387082765345cff8c",
+                PROJECT_ID,
                 {
                     "package_code": "family_estate_concierge",
                     "package_slug": "family_estate_concierge",
@@ -226,12 +228,12 @@ class LinkKeyVerifiedAcquisitionTests(unittest.TestCase):
         ):
             self.assertTrue(
                 link_key_service.project_supports_household_links(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
             )
             self.assertTrue(
                 link_key_service.project_supports_link_keys(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
             )
 
@@ -251,17 +253,17 @@ class LinkKeyVerifiedAcquisitionTests(unittest.TestCase):
         ):
             self.assertTrue(
                 link_key_service.project_supports_link_keys(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
             )
             self.assertFalse(
                 link_key_service.project_supports_household_links(
-                    "69c0402387082765345cff8c"
+                    PROJECT_ID
                 )
             )
 
     def test_manager_role_must_be_owner_or_co_owner(self):
-        project = {"_id": "69c0402387082765345cff8c"}
+        project = {"_id": PROJECT_ID}
         acquisition = {
             "acquisition_source": "paid_order",
             "resolved_entitlements": {"can_link_households": True},
@@ -281,7 +283,7 @@ class LinkKeyVerifiedAcquisitionTests(unittest.TestCase):
         ):
             self.assertFalse(
                 link_key_service.user_can_manage_project(
-                    "69c0402387082765345cff8c",
+                    PROJECT_ID,
                     "user-1",
                     "user@example.com",
                 )
@@ -302,7 +304,7 @@ class LinkKeyVerifiedAcquisitionTests(unittest.TestCase):
         ):
             self.assertTrue(
                 link_key_service.user_can_manage_project(
-                    "69c0402387082765345cff8c",
+                    PROJECT_ID,
                     "user-1",
                     "user@example.com",
                 )

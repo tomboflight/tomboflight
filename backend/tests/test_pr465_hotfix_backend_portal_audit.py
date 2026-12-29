@@ -1,3 +1,6 @@
+import io
+import json
+import os
 import re
 import unittest
 from pathlib import Path
@@ -5,12 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from bson import ObjectId
+from pymongo.errors import OperationFailure
 
 from app.core.package_catalog import get_package
 from app.core.package_mapping import resolve_package_identity
 from app.schemas.billing import build_subscription_summary
 from app.services import billing_service, workspace_access_service
 from app.services.entitlement_service import resolve_project_entitlements
+from scripts import audit_larry_workspace_integrity as workspace_audit
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -137,15 +142,15 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
         self.assertTrue(_extract_bool(legacy_plus_block, "can_use_link_keys"))
         self.assertTrue(_extract_bool(legacy_plus_block, "can_manage_link_keys"))
 
-    def test_larry_legacy_plus_workspace_context_snapshot(self):
+    def test_synthetic_legacy_plus_workspace_context_snapshot(self):
         current_user = {
-            "id": "larry-user-id",
-            "email": "larrycr27@gmail.com",
+            "id": "synthetic-user-id",
+            "email": "owner@example.test",
             "role": "customer",
         }
-        project_id = "69c0402387082765345cff8c"
-        family_id = "69bf98b54c5cb5a4236446dd"
-        household_id = "69c0402387082765345cff8b"
+        project_id = "00000000" + "1" * 16
+        family_id = "00000000" + "2" * 16
+        household_id = "00000000" + "3" * 16
         resolved = resolve_project_entitlements("legacy_plus", [])
         paid_order = {
             "project_id": project_id,
@@ -204,7 +209,7 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
 
         self.assertEqual(payload["status"], "active")
         self.assertIsNone(payload["blocking_reason"])
-        self.assertEqual(payload["user"]["email"], "larrycr27@gmail.com")
+        self.assertEqual(payload["user"]["email"], "owner@example.test")
         self.assertEqual(payload["user"]["role"], "customer")
         self.assertEqual(payload["workspace"]["project_id"], project_id)
         self.assertEqual(payload["workspace"]["family_id"], family_id)
@@ -232,7 +237,7 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
         self.assertEqual(payload["membership"]["access_via"], "owner_fallback_or_project_member")
 
     def test_workspace_context_blocks_foreign_project_id(self):
-        foreign_project_id = "69c0402387082765345cffff"
+        foreign_project_id = "00000000" + "4" * 16
         with (
             patch.object(
                 workspace_access_service,
@@ -273,8 +278,8 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
         repair_mock.assert_not_called()
 
     def test_entitlement_repair_idempotent(self):
-        project_id = "69c0402387082765345cff8c"
-        email = "larrycr27@gmail.com"
+        project_id = "00000000" + "5" * 16
+        email = "repair@example.test"
         orders = _FakeCollection(
             [
                 {
@@ -330,8 +335,8 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
         self.assertGreaterEqual(audit_mock.call_count, 1)
 
     def test_workspace_context_objectid_string_compatibility(self):
-        project_id = "69c0402387082765345cff8c"
-        family_id = "69bf98b54c5cb5a4236446dd"
+        project_id = "00000000" + "6" * 16
+        family_id = "00000000" + "7" * 16
         project_oid = ObjectId(project_id)
         family_oid = ObjectId(family_id)
         projects = _FakeCollection([{"_id": project_oid, "family_id": family_id}])
@@ -578,7 +583,7 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
         self.assertNotIn("Zara Carter", homepage)
         self.assertNotIn("Camille Benton", homepage)
         self.assertNotIn("Micah Benton + Zara Benton", homepage)
-        self.assertNotIn("larrycr27@gmail.com", homepage.lower())
+        self.assertNotRegex(homepage.lower(), r"[\w.+-]+@(?:gmail|googlemail)\.com\b")
 
     def test_moreland_viewer_demo_public(self):
         homepage = (REPO_ROOT / "index.html").read_text(encoding="utf-8")
@@ -596,6 +601,164 @@ class PR465BackendPortalAuditTests(unittest.TestCase):
         self.assertIn("Demo Data", manifest)
         self.assertIn("Private viewer locked", viewer_html)
         self.assertNotIn("Private viewer locked", manifest)
+
+
+class _ReadOnlyCollection:
+    """Projection-aware test double that deliberately exposes no write operations."""
+
+    def __init__(self, *documents):
+        self.documents = list(documents)
+
+    def find(self, query, projection):
+        matches = _FakeCollection(self.documents).find(query)
+        return _FakeCursor(
+            {key: value for key, value in doc.items() if projection.get(key, key == "_id")}
+            for doc in matches
+        )
+
+
+class ReadOnlyWorkspaceAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.target = {
+            "email": "owner@example.test",
+            "project_id": "00000000" + "1" * 16,
+            "family_root_id": "00000000" + "2" * 16,
+            "household_id": "00000000" + "3" * 16,
+            "intake_id": "00000000" + "4" * 16,
+        }
+        self.env = {
+            "MONGO_URI": "mongodb://db.invalid",
+            "MONGO_DB_NAME": "synthetic_audit",
+            "WORKSPACE_AUDIT_TARGET_JSON": json.dumps(self.target),
+        }
+        owner = "synthetic-owner"
+        project = self.target["project_id"]
+        family = self.target["family_root_id"]
+        flags = dict.fromkeys(workspace_audit.REQUIRED_ENTITLEMENTS_TRUE, True)
+        flags["can_use_household_vault"] = True
+        self.db = {
+            "users": _ReadOnlyCollection({
+                "_id": owner, "email": self.target["email"], "role": "customer",
+                "stripe_customer_id": "synthetic-provider-reference",
+            }),
+            "projects": _ReadOnlyCollection({
+                "_id": ObjectId(project), "owner_user_id": owner, "family_id": family,
+                "household_id": self.target["household_id"], "intake_submission_id": self.target["intake_id"],
+                "project_lane": "household",
+            }),
+            "orders": _ReadOnlyCollection(
+                {"project_id": "other", "user_id": owner, "status": "paid", "package_code": "other"},
+                {"project_id": project, "user_id": owner, "status": "succeeded", "package_slug": "legacy-plus"},
+            ),
+            "families": _ReadOnlyCollection({"_id": ObjectId(family), "project_id": project}),
+            "project_entitlements": _ReadOnlyCollection({
+                "project_id": ObjectId(project), "status": "active", "package_code": "legacy_plus",
+                "package_lane": "household", "resolved_entitlements": flags,
+            }),
+            "intake_submissions": _ReadOnlyCollection({
+                "id": self.target["intake_id"], "owner_email": self.target["email"],
+                "project_id": project, "status": "build_ready",
+            }),
+            "project_members": _ReadOnlyCollection({"project_id": project, "user_id": owner, "status": "active"}),
+            "uploaded_files": _ReadOnlyCollection(
+                {"project_id": ObjectId(project), "category": "private_media"},
+                {"project_id": project, "category": "other"},
+                {"project_id": "other", "category": "private_media"},
+            ),
+            "issued_certificates": _ReadOnlyCollection(
+                {"family_id": family}, {"project_id": project}, {"family_id": family, "project_id": "other"},
+            ),
+            "viewer_manifests": _ReadOnlyCollection(),
+        }
+
+    def run_audit(self, *, connection_error=False):
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(workspace_audit, "MongoClient") as client,
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+            patch("sys.stderr", new_callable=io.StringIO) as errors,
+        ):
+            client.return_value.__enter__.return_value = {self.env.get("MONGO_DB_NAME"): self.db}
+            if connection_error:
+                client.side_effect = RuntimeError(self.env["MONGO_URI"] + self.target["email"])
+            status = workspace_audit.main()
+        report = output.getvalue() + errors.getvalue()
+        for value in [*self.target.values(), *self.env.values(), "synthetic-owner", "synthetic-provider-reference"]:
+            if value:
+                self.assertNotIn(value, report + repr(workspace_audit._results))
+        return status, report, client
+
+    def test_requires_private_database_and_every_target_before_connection(self):
+        for key in self.env:
+            with self.subTest(missing=key), patch.dict(self.env, {key: ""}):
+                status, _, client = self.run_audit()
+                self.assertEqual(status, 1)
+                client.assert_not_called()
+        for key in self.target:
+            target = dict(self.target)
+            del target[key]
+            with self.subTest(missing=key), patch.dict(self.env, WORKSPACE_AUDIT_TARGET_JSON=json.dumps(target)):
+                status, _, client = self.run_audit()
+                self.assertEqual(status, 1)
+                client.assert_not_called()
+        for change in (
+            {"DRY_RUN": "false"},
+            {"WORKSPACE_AUDIT_TARGET_JSON": "invalid"},
+            {"WORKSPACE_AUDIT_TARGET_JSON": json.dumps({**self.target, "project_id": {"$ne": None}})},
+            {"WORKSPACE_AUDIT_TARGET_JSON": json.dumps({**self.target, "email": " "})},
+        ):
+            with self.subTest(change=change), patch.dict(self.env, change):
+                status, _, client = self.run_audit()
+                self.assertEqual(status, 1)
+                client.assert_not_called()
+
+    def test_project_scoped_read_only_metadata_and_redaction(self):
+        status, report, client = self.run_audit()
+        self.assertEqual(status, 0, report)
+        self.assertIn("Warnings 0", report)
+        self.assertIn("1 vault records of 2", report)
+        self.assertIn("Certificate count (2)", report)
+        self.assertIn("Entitlement can_use_household_vault is true", report)
+        self.assertFalse(client.call_args.kwargs["retryWrites"])
+        client.return_value.__exit__.assert_called_once()
+
+    def test_legacy_owner_and_top_level_flags(self):
+        project = self.db["projects"].documents[0]
+        project["owner_id"] = project.pop("owner_user_id")
+        ent = self.db["project_entitlements"].documents[0]
+        ent.update(ent.pop("resolved_entitlements"))
+        self.db["orders"].documents[1]["status"] = "paid"
+        status, report, _ = self.run_audit()
+        self.assertEqual(status, 0, report)
+        self.assertIn("Warnings 0", report)
+
+    def test_nested_vault_denial_cannot_be_overridden_by_legacy_flag(self):
+        ent = self.db["project_entitlements"].documents[0]
+        ent["can_use_household_vault"] = True
+        ent["resolved_entitlements"]["can_use_household_vault"] = False
+        status, report, _ = self.run_audit()
+        self.assertEqual(status, 1)
+        self.assertIn("[FAIL] Entitlement can_use_household_vault is true", report)
+
+    def test_foreign_owner_stops_before_workspace_queries_even_if_email_matches(self):
+        self.db["projects"].documents[0].update(owner_user_id="other", owner_email=self.target["email"])
+        with patch.object(self.db["orders"], "find") as find_orders:
+            status, report, _ = self.run_audit()
+        self.assertEqual(status, 1)
+        self.assertIn("Owner mismatch", report)
+        find_orders.assert_not_called()
+
+    def test_connection_failures_never_echo_target_or_uri(self):
+        status, report, _ = self.run_audit(connection_error=True)
+        self.assertEqual(status, 1)
+        self.assertIn("Unable to complete", report)
+
+    def test_optional_viewer_collection_access_only_warns(self):
+        denied = OperationFailure(self.target["project_id"], code=13)
+        with patch.object(self.db["viewer_manifests"], "find", side_effect=denied):
+            status, report, _ = self.run_audit()
+        self.assertEqual(status, 0, report)
+        self.assertIn("[WARNING] Optional viewer manifests", report)
 
 
 if __name__ == "__main__":

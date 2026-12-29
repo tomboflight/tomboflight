@@ -1,4 +1,8 @@
 import importlib
+import json
+import tempfile
+from contextlib import redirect_stdout
+from io import StringIO
 import sys
 import unittest
 from pathlib import Path
@@ -8,6 +12,44 @@ from unittest.mock import patch
 from bson import ObjectId
 
 from scripts import complete_internal_validation_accounts as script
+
+
+def _synthetic_inputs():
+    def identity(index):
+        return {
+            "full_name": f"Fixture Person {index}",
+            "email": f"person{index}@example.test",
+            "user_id": f"{index * 10 + 1:024x}",
+            "project_id": f"{index * 10 + 2:024x}",
+            "family_id": f"{index * 10 + 3:024x}",
+            "household_id": f"{index * 10 + 4:024x}",
+            "intake_submission_id": f"{index * 10 + 5:024x}",
+            "expected_project_name": f"Fixture Workspace {index}",
+            "required_payment_link_id": "plink_" + f"fixture{index}",
+        }
+    return {
+        "environment": "development",
+        "database_name": "validation_fixture",
+        "portrait_owner": identity(1),
+        "upgraded_household": identity(2),
+        "legacy_owner": identity(3),
+        "prototype": {"project_id": f"{41:024x}", "owner_email": "prototype@example.test"},
+        "canonical_mint": {
+            "token_id": "7",
+            "chain": "fixture-chain",
+            "contract_address": "0x" + "1" * 40,
+            "tx_hash": "0x" + "2" * 64,
+            "wallet_address": "0x" + "3" * 40,
+            "mint_record_id": f"{42:024x}",
+            "version_number": 3,
+        },
+        "upgrade_authorization": {
+            "source": "CEO operator confirmation",
+            "authorized_by": "Fixture Operator",
+            "authorization_date": "2020-01-01",
+            "upgrade_reason": "Synthetic authorization for a test fixture",
+        },
+    }
 
 
 class _FakeCursor:
@@ -32,8 +74,8 @@ class _FakeCollection:
     def _matches(self, doc, query):
         if not query:
             return True
-        if "$or" in query:
-            return any(self._matches(doc, item) for item in query["$or"])
+        if "$or" in query and not any(self._matches(doc, item) for item in query["$or"]):
+            return False
         for key, expected in query.items():
             if key == "$or":
                 continue
@@ -95,9 +137,10 @@ class _FakeCollection:
 
 
 class _FakeDB(dict):
-    def __init__(self, *, mint_wallet_only: bool = False):
-        self.name = "tomboflight"
-        specs = script.account_specs()
+    def __init__(self, config, *, mint_wallet_only: bool = False):
+        self.name = config.database_name
+        mint = config.canonical_mint.model_dump()
+        specs = script.account_specs(config)
         users = []
         projects = []
         entitlements = []
@@ -126,8 +169,8 @@ class _FakeDB(dict):
                     "family_id": spec.family_id,
                     "household_id": spec.household_id,
                     "mint_wallet": (
-                        script.EXPECTED_LARRY_CANONICAL_MINT["wallet_address"]
-                        if spec.key == "larry_robinson"
+                        mint["wallet_address"]
+                        if spec.key == "legacy_owner"
                         else None
                     ),
                 }
@@ -171,23 +214,23 @@ class _FakeDB(dict):
             {
                 "_id": ObjectId(),
                 "event_type": "package_upgrade",
-                "project_id": ObjectId(specs["keith_goffigan"].project_id),
-                "customer_email": specs["keith_goffigan"].email,
+                "project_id": ObjectId(specs["upgraded_household"].project_id),
+                "customer_email": specs["upgraded_household"].email,
                 "details": {"authorization_source": "stored_record"},
             }
         ]
         mint_records = [
             {
-                "_id": ObjectId(script.EXPECTED_LARRY_CANONICAL_MINT["mint_record_id"]),
-                "project_id": ObjectId(specs["larry_robinson"].project_id),
+                "_id": ObjectId(mint["mint_record_id"]),
+                "project_id": ObjectId(specs["legacy_owner"].project_id),
                 "canonical": True,
-                "token_id": script.EXPECTED_LARRY_CANONICAL_MINT["token_id"],
-                "chain": script.EXPECTED_LARRY_CANONICAL_MINT["chain"],
-                "contract_address": script.EXPECTED_LARRY_CANONICAL_MINT["contract_address"],
-                "tx_hash": script.EXPECTED_LARRY_CANONICAL_MINT["tx_hash"],
-                "wallet_address": "" if mint_wallet_only else script.EXPECTED_LARRY_CANONICAL_MINT["wallet_address"],
-                "mint_wallet": script.EXPECTED_LARRY_CANONICAL_MINT["wallet_address"],
-                "version_number": script.EXPECTED_LARRY_CANONICAL_MINT["version_number"],
+                "token_id": mint["token_id"],
+                "chain": mint["chain"],
+                "contract_address": mint["contract_address"],
+                "tx_hash": mint["tx_hash"],
+                "wallet_address": "" if mint_wallet_only else mint["wallet_address"],
+                "mint_wallet": mint["wallet_address"],
+                "version_number": mint["version_number"],
             }
         ]
 
@@ -215,73 +258,179 @@ class _FakeDB(dict):
 
 
 class InternalValidationAccountCompletionScriptTests(unittest.TestCase):
-    def test_apply_mode_requires_confirmation_phrase(self):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config_path = Path(directory.name) / "private.json"
+        self.report_path = Path(directory.name) / "report.json"
+        self.raw = _synthetic_inputs()
+        self.config = script.ValidationInputs.model_validate(self.raw)
+        self.specs = script.account_specs(self.config)
+        self.mint = self.config.canonical_mint.model_dump()
+        self.authorization = self.config.upgrade_authorization.model_dump(exclude={"upgrade_reason"})
+        self._write_input(self.raw)
+
+    def _write_input(self, data):
+        self.config_path.write_text(json.dumps(data), encoding="utf-8")
+        self.config_path.chmod(0o600)
+
+    def _run(self, *flags, db=None):
+        # None by default ensures a missing precondition cannot reach a real client.
+        output = StringIO()
         with (
-            patch.object(
-                sys,
-                "argv",
-                [
-                    "complete_internal_validation_accounts.py",
-                    "--apply",
-                    "--confirm-apply",
-                    "WRONG",
-                    "--environment",
-                    "production",
-                    "--database-name",
-                    "tomboflight",
-                    "--report-path",
-                    "/tmp/report.json",
-                ],
-            ),
-            patch.object(script, "connect_to_mongo") as connect_mock,
+            patch.object(sys, "argv", ["validation", *map(str, flags)]),
+            patch.object(script, "connect_to_mongo", return_value=db) as connect,
+            patch.object(script, "close_mongo_connection"),
+            redirect_stdout(output),
         ):
-            result = script.main()
-        self.assertEqual(result, 2)
-        connect_mock.assert_not_called()
+            code = script.main()
+        return code, connect, output.getvalue()
 
-    def test_account_specs_exact_expected_values(self):
-        specs = script.account_specs()
-        self.assertEqual(specs["jennifer_wood"].user_id, "69c5c8db3bb71c27eee96ec6")
-        self.assertEqual(specs["jennifer_wood"].project_id, "69c5d5023bb71c27eee96ed5")
-        self.assertEqual(specs["jennifer_wood"].family_id, "69c5d5023bb71c27eee96ed3")
-        self.assertEqual(specs["jennifer_wood"].household_id, "69c5d5023bb71c27eee96ed4")
-        self.assertEqual(specs["jennifer_wood"].intake_submission_id, "69c5d3b83bb71c27eee96ed2")
-        self.assertEqual(specs["jennifer_wood"].email, "queenjwood@gmail.com")
-        self.assertEqual(specs["jennifer_wood"].expected_package_code, "digital_legacy_portrait")
-        self.assertEqual(specs["jennifer_wood"].expected_lane, "portrait")
+    def _apply_flags(self):
+        return [
+            "--apply", "--confirm-apply", script.required_confirmation_phrase(),
+            "--environment", "development", "--database-name", "validation_fixture",
+            "--report-path", self.report_path,
+        ]
 
-        self.assertNotIn("marquis_floyd", specs)
+    def test_apply_mode_requires_confirmation_phrase(self):
+        flags = self._apply_flags()
+        flags[2] = "WRONG"
+        result, connect, _ = self._run("--private-config", self.config_path, *flags)
+        self.assertEqual(result, script.EXIT_VALIDATION_ERROR)
+        connect.assert_not_called()
 
-        self.assertEqual(specs["keith_goffigan"].user_id, "69c5c8493bb71c27eee96ec5")
-        self.assertEqual(specs["keith_goffigan"].project_id, "69c5d6c43bb71c27eee96ed8")
-        self.assertEqual(specs["keith_goffigan"].family_id, "69c5d6c43bb71c27eee96ed6")
-        self.assertEqual(specs["keith_goffigan"].household_id, "69c5d6c43bb71c27eee96ed7")
-        self.assertEqual(specs["keith_goffigan"].intake_submission_id, "69c5d1a83bb71c27eee96ed1")
-        self.assertEqual(specs["keith_goffigan"].email, "chief757@outlook.com")
-        self.assertEqual(specs["keith_goffigan"].expected_package_code, "household_foundation")
-        self.assertEqual(specs["keith_goffigan"].expected_lane, "household")
-        self.assertEqual(specs["keith_goffigan"].original_package_code, "digital_legacy_portrait")
+    def test_no_implicit_targets_in_audit_or_apply(self):
+        for flags in ([], self._apply_flags()):
+            with self.subTest(apply=bool(flags)):
+                result, connect, _ = self._run(*flags)
+                self.assertEqual(result, script.EXIT_VALIDATION_ERROR)
+                connect.assert_not_called()
+                self.assertFalse(self.report_path.exists())
 
-        self.assertEqual(specs["larry_robinson"].user_id, "69be17d9c6ef5c9cb36af187")
-        self.assertEqual(specs["larry_robinson"].project_id, "69c0402387082765345cff8c")
-        self.assertEqual(specs["larry_robinson"].family_id, "69bf98b54c5cb5a4236446dd")
-        self.assertEqual(specs["larry_robinson"].household_id, "69c0402387082765345cff8b")
-        self.assertEqual(specs["larry_robinson"].intake_submission_id, "69bf55189e86117b345ec516")
-        self.assertEqual(specs["larry_robinson"].email, "larrycr27@gmail.com")
-        self.assertEqual(specs["larry_robinson"].expected_package_code, "legacy_plus")
-        self.assertEqual(specs["larry_robinson"].expected_lane, "household")
+    def test_invalid_private_configuration_is_rejected_before_connecting(self):
+        for damage in (
+            lambda obj: obj.pop("legacy_owner"),
+            lambda obj: obj["upgraded_household"].update(user_id="bad-id"),
+            lambda obj: obj["portrait_owner"].update(required_payment_link_id=""),
+            lambda obj: obj["portrait_owner"].update(email="invalid"),
+            lambda obj: obj["portrait_owner"].update(expected_package_code="legacy_plus"),
+            lambda obj: obj.update(extra_target=obj["legacy_owner"]),
+            lambda obj: obj["prototype"].update(owner_email=obj["legacy_owner"]["email"]),
+            lambda obj: obj["canonical_mint"].update(version_number=True),
+            lambda obj: obj["canonical_mint"].update(tx_hash="invalid"),
+            lambda obj: obj["upgrade_authorization"].update(authorization_date="2025-02-31"),
+            lambda obj: obj["upgraded_household"].update(project_id=obj["legacy_owner"]["project_id"]),
+        ):
+            raw = _synthetic_inputs()
+            damage(raw)
+            self._write_input(raw)
+            code, connect, output = self._run("--private-config", self.config_path)
+            self.assertEqual(code, script.EXIT_VALIDATION_ERROR)
+            self.assertNotIn("@example.test", output)
+            self.assertNotIn(str(self.config_path), output)
+            connect.assert_not_called()
+        for malformed in ("{", '{"a": 1, "a": 2}'):
+            self.config_path.write_text(malformed, encoding="utf-8")
+            code, connect, _ = self._run("--private-config", self.config_path)
+            self.assertEqual(code, script.EXIT_VALIDATION_ERROR)
+            connect.assert_not_called()
+
+    def test_unsafe_files_and_context_mismatches_are_rejected(self):
+        alias = self.config_path.parent / "alias"
+        alias.symlink_to(self.config_path)
+        for path, args in (
+            (alias, []),
+            (self.config_path, ["--report-path", self.config_path]),
+            (self.config_path, ["--report-path", f"{self.config_path} "]),
+            (self.config_path, ["--report-path", self.config_path.parent]),
+            (self.config_path, ["--environment", "production"]),
+            (self.config_path, ["--database-name", "other"]),
+            (self.config_path, ["--operator-authorized-by", "different operator"]),
+        ):
+            result, connect, _ = self._run("--private-config", path, *args)
+            self.assertEqual(result, script.EXIT_VALIDATION_ERROR)
+            connect.assert_not_called()
+        self.config_path.chmod(0o644)
+        result, connect, _ = self._run("--private-config", self.config_path)
+        self.assertEqual(result, script.EXIT_VALIDATION_ERROR)
+        connect.assert_not_called()
+
+    def test_apply_without_private_authorization_rejected_even_with_cli_flags(self):
+        self.raw.pop("upgrade_authorization")
+        self._write_input(self.raw)
+        for flags in ([], [
+            "--operator-authorization-source", "CEO operator confirmation",
+            "--operator-authorized-by", "Fixture Operator", "--operator-authorization-date", "2020-01-01",
+        ]):
+            result, connect, _ = self._run("--private-config", self.config_path, *self._apply_flags(), *flags)
+            self.assertEqual(result, script.EXIT_VALIDATION_ERROR)
+            connect.assert_not_called()
+
+    def test_account_specs_use_configured_targets_and_fixed_package_lanes(self):
+        expected = {
+            "portrait_owner": ("digital_legacy_portrait", "portrait"),
+            "upgraded_household": ("household_foundation", "household"),
+            "legacy_owner": ("legacy_plus", "household"),
+        }
+        self.assertEqual(set(self.specs), set(expected))
+        for role, (package, lane) in expected.items():
+            spec = self.specs[role]
+            for key, value in self.raw[role].items():
+                self.assertEqual(getattr(spec, key), value)
+            self.assertEqual(spec.expected_package_code, package)
+            self.assertEqual(spec.expected_lane, lane)
+            self.assertEqual(spec.requires_upgrade_evidence, role == "upgraded_household")
+        self.assertEqual(self.specs["upgraded_household"].original_package_code, "digital_legacy_portrait")
 
     def test_audit_mode_main_performs_no_writes(self):
-        fake_db = _FakeDB()
-        with (
-            patch.object(sys, "argv", ["complete_internal_validation_accounts.py", "--database-name", "tomboflight"]),
-            patch.object(script, "connect_to_mongo", return_value=fake_db),
-            patch.object(script, "close_mongo_connection"),
-        ):
-            exit_code = script.main()
-        self.assertIn(exit_code, {0, 20})
+        fake_db = _FakeDB(self.config)
+        code, connect, output = self._run("--private-config", self.config_path, "--report-path", self.report_path, db=fake_db)
+        self.assertIn(code, {script.EXIT_OK, script.EXIT_CONTENT_ONLY_GAPS})
+        connect.assert_called_once_with()
+        self.assertNotIn("@example.test", output)
+        self.assertNotIn("Fixture Operator", output)
+        self.assertNotIn(self.mint["wallet_address"], output)
+        self.assertEqual(self.report_path.stat().st_mode & 0o777, 0o600)
+        report = json.loads(self.report_path.read_text(encoding="utf-8"))
+        self.assertEqual(report["write_log_count"], 0)
+        self.assertEqual(report["operator_authorization"], self.authorization)
+        self.assertEqual(len(report["accounts_current_state"]), 3)
         for collection in fake_db.values():
             self.assertEqual(collection.writes, [])
+
+    def test_unauthorized_audit_preserves_business_decision(self):
+        self.raw.pop("upgrade_authorization")
+        self._write_input(self.raw)
+        fake_db = _FakeDB(self.config)
+        fake_db["finance_events"].docs.clear()
+        code, _, output = self._run("--private-config", self.config_path, db=fake_db)
+        self.assertIn(code, {script.EXIT_OK, script.EXIT_CONTENT_ONLY_GAPS})
+        self.assertEqual(json.loads(output)["final_verdict"], script.AUDIT_VERDICT_AUTH_REQUIRED)
+
+    def test_connected_database_name_must_match_the_private_configuration(self):
+        fake_db = _FakeDB(self.config)
+        fake_db.name = "unrelated_database"
+        code, _, output = self._run("--private-config", self.config_path, db=fake_db)
+        self.assertEqual(code, script.EXIT_VALIDATION_ERROR)
+        self.assertNotIn(fake_db.name, output)
+
+    def test_authorized_apply_passes_only_the_configured_scope_to_repair(self):
+        fake_db = _FakeDB(self.config)
+        with patch.object(script, "_apply_controlled_repairs", return_value=[]) as repair:
+            code, _, _ = self._run("--private-config", self.config_path, *self._apply_flags(), db=fake_db)
+        self.assertIn(code, {script.EXIT_OK, script.EXIT_CONTENT_ONLY_GAPS})
+        repair.assert_called_once()
+        self.assertEqual(repair.call_args.args[1], self.specs)
+        self.assertEqual(repair.call_args.kwargs["authorization"], self.config.upgrade_authorization)
+
+    def test_identity_conflict_blocks_apply_before_writes(self):
+        fake_db = _FakeDB(self.config)
+        fake_db["projects"].docs[0]["owner_email"] = "different@example.test"
+        with patch.object(script, "_apply_controlled_repairs") as repair:
+            with self.assertRaisesRegex(RuntimeError, "project_owner_conflict"):
+                self._run("--private-config", self.config_path, *self._apply_flags(), db=fake_db)
+        repair.assert_not_called()
 
     def test_module_import_does_not_connect_database(self):
         module_name = "scripts.complete_internal_validation_accounts"
@@ -297,23 +446,23 @@ class InternalValidationAccountCompletionScriptTests(unittest.TestCase):
             else:
                 sys.modules.pop(module_name, None)
 
-    def test_larry_mint_wallet_alias_does_not_trigger_conflict(self):
-        fake_db = _FakeDB(mint_wallet_only=True)
-        audit = script._audit_account(fake_db, script.account_specs()["larry_robinson"])
-        self.assertNotIn("unexpected_larry_mint_conflict", audit.get("conflicts") or [])
+    def test_legacy_mint_wallet_alias_does_not_trigger_conflict(self):
+        fake_db = _FakeDB(self.config, mint_wallet_only=True)
+        audit = script._audit_account(fake_db, self.specs["legacy_owner"], self.config.canonical_mint)
+        self.assertNotIn("unexpected_canonical_mint_conflict", audit.get("conflicts") or [])
         self.assertEqual(
             (audit.get("mint") or {}).get("wallet_address"),
-            script.EXPECTED_LARRY_CANONICAL_MINT["wallet_address"],
+            self.mint["wallet_address"],
         )
 
     def test_audit_completion_verdict_uses_updated_terms(self):
         verdict = script._audit_completion_verdict([], [])
         self.assertEqual(verdict, script.AUDIT_VERDICT_SAFE_REPAIRS)
 
-    def test_keith_verdict_is_authorized_upgrade_pending_apply(self):
+    def test_household_verdict_is_authorized_upgrade_pending_apply(self):
         verdict = script._final_verdict_for_account(
             {
-                "account_key": "keith_goffigan",
+                "account_key": "upgraded_household",
                 "conflicts": ["missing_upgrade_evidence"],
                 "upgrade": {"authorization_satisfied": True},
                 "actual_content_inventory": [],
@@ -327,7 +476,7 @@ class InternalValidationAccountCompletionScriptTests(unittest.TestCase):
     def test_business_authorizations_needed_empty_when_ceo_auth_applied(self):
         audits = [
             {
-                "account_key": "keith_goffigan",
+                "account_key": "upgraded_household",
                 "conflicts": ["missing_upgrade_evidence"],
                 "upgrade": {"event_id": None, "proposed_action_when_missing": "x"},
                 "system_completion_matrix": {},
@@ -335,43 +484,36 @@ class InternalValidationAccountCompletionScriptTests(unittest.TestCase):
         ]
         script._apply_operator_authorization(
             audits,
-            {
-                "source": "CEO operator confirmation",
-                "authorized_by": "Larry Robinson",
-                "authorization_date": "2026-07-12",
-            },
+            self.authorization,
         )
         self.assertEqual(script._business_authorizations_needed(audits), [])
 
-    def test_proposed_repairs_lists_larry_no_write_when_not_required(self):
+    def test_proposed_repairs_lists_legacy_no_write_when_not_required(self):
         audits = [
             {
-                "account_key": "larry_robinson",
+                "account_key": "legacy_owner",
                 "conflicts": [],
                 "mint": {
-                    "mint_record_id": script.EXPECTED_LARRY_CANONICAL_MINT["mint_record_id"],
-                    "wallet_address": script.EXPECTED_LARRY_CANONICAL_MINT["wallet_address"],
-                    "wallet_field_sources": {"project.mint_wallet": script.EXPECTED_LARRY_CANONICAL_MINT["wallet_address"]},
+                    "mint_record_id": self.mint["mint_record_id"],
+                    "wallet_address": self.mint["wallet_address"],
+                    "wallet_field_sources": {"project.mint_wallet": self.mint["wallet_address"]},
                 },
             }
         ]
         repairs = script._build_proposed_repairs(
             audits,
-            script.account_specs(),
-            {
-                "source": "CEO operator confirmation",
-                "authorized_by": "Larry Robinson",
-                "authorization_date": "2026-07-12",
-            },
+            self.specs,
+            self.authorization,
+            self.config.canonical_mint,
         )
-        larry = [item for item in repairs if item.get("account_key") == "larry_robinson"][0]
-        self.assertEqual(larry.get("proposed_value"), "no_write_required")
+        legacy = [item for item in repairs if item.get("account_key") == "legacy_owner"][0]
+        self.assertEqual(legacy.get("proposed_value"), "no_write_required")
 
     def test_intended_state_summary_lists_all_accounts(self):
-        summary = script.build_intended_state_summary(script.account_specs())
+        summary = script.build_intended_state_summary(self.specs)
         self.assertEqual(len(summary), 3)
         keys = {item["account_key"] for item in summary}
-        self.assertEqual(keys, {"jennifer_wood", "keith_goffigan", "larry_robinson"})
+        self.assertEqual(keys, {"portrait_owner", "upgraded_household", "legacy_owner"})
 
 
 if __name__ == "__main__":

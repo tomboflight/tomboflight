@@ -30,7 +30,7 @@ class AssetDeliveryRouteTests(unittest.TestCase):
     def test_delivery_payload_uses_customer_wallet_fallback(self):
         current_user = {"id": "user-1", "email": "customer@example.com"}
         project = {
-            "_id": "69c0402387082765345cff8c",
+            "_id": "000000000000000000000101",
             "project_name": "Test Workspace",
             "created_at": "2026-04-14T00:00:00Z",
         }
@@ -59,12 +59,12 @@ class AssetDeliveryRouteTests(unittest.TestCase):
         self.assertEqual(payload["customer_wallet"], "0xabc123")
 
     def test_resolve_order_for_project_prefers_project_orders_for_shared_workspace(self):
-        project_id = "507f1f77bcf86cd799439011"
-        paid_order_id = ObjectId("507f1f77bcf86cd799439099")
+        project_id = "000000000000000000000102"
+        paid_order_id = ObjectId("000000000000000000000103")
         fake_orders = _FakeOrdersCollection(
             [
                 {
-                    "_id": ObjectId("507f1f77bcf86cd799439055"),
+                    "_id": ObjectId("000000000000000000000104"),
                     "project_id": ObjectId(project_id),
                     "item_type": "package",
                     "status": "pending",
