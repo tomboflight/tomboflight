@@ -13,13 +13,26 @@ Customer-facing iOS and Android app for Tomb of Light.
 
 ```bash
 nvm use
-npm install
+npm ci
 npm run typecheck
 npm test
 npx expo-doctor
 npm run start
 npm run build:web
 ```
+
+## Dependency compatibility
+
+Expo SDK 53 uses older interfaces for archive extraction, image dimensions
+and query decoding. The small local packages in `tools/` adapt these calls
+to patched upstream releases. Keep the npm aliases and the scoped overrides
+together when refreshing the lockfile. Expo Router 5.1 imports `query-string`
+directly, so the app declares it explicitly.
+
+`npm test` runs the compatibility checks before Jest. After changing dependencies,
+run `npm ci`, `npm audit --audit-level=high`, the tests and type check, then
+export web, Android and iOS bundles. When upgrading Expo, review which adapters
+and overrides are still needed and verify template extraction in a clean prebuild.
 
 ## Environment
 
@@ -61,7 +74,7 @@ npx eas-cli build --profile production --platform android
 
 ## Notes
 
-- Use Node LTS (20.x or 22.x). Newer Node 25 can cause Expo CLI runtime errors.
+- Use Node 22.13 or newer on the 22.x line. EAS builds use Node 22.24.0.
 - The hosted API fallback is `https://tomboflight-api.onrender.com`; use a LAN URL only for local backend testing on a physical device.
 - Run `npx eas-cli init` once for the connected Expo account before the first EAS build. It adds the project identity to the local app configuration.
 - Keep admin tools out of the mobile app.
