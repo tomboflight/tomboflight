@@ -75,6 +75,17 @@
     },
     "query-string": {
       "decode-uri-component": "$decode-uri-component"
-    }
+    },
+    "expo-dev-launcher": {
+      "ajv": "8.18.0"
+    },
+    "expo-router": {
+      "semver@7": "7.8.6"
+    },
+    "xcode": {
+      "uuid": "11.1.1"
+    },
+    "glob@>=10 <15": "14.0.9",
+    "minimatch@>=9 <12": "11.0.30"
   }
 }
