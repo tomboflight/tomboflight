@@ -14,7 +14,8 @@
       "env": {
         "EXPO_PUBLIC_ENV": "development",
         "EXPO_PUBLIC_API_BASE_URL": "https://tomboflight-api.onrender.com"
-      }
+      },
+      "node": "22.24.0"
     },
     "preview": {
       "distribution": "internal",
@@ -28,7 +29,8 @@
       "env": {
         "EXPO_PUBLIC_ENV": "preview",
         "EXPO_PUBLIC_API_BASE_URL": "https://tomboflight-api.onrender.com"
-      }
+      },
+      "node": "22.24.0"
     },
     "production": {
       "channel": "production",
@@ -36,7 +38,8 @@
       "env": {
         "EXPO_PUBLIC_ENV": "production",
         "EXPO_PUBLIC_API_BASE_URL": "https://tomboflight-api.onrender.com"
-      }
+      },
+      "node": "22.24.0"
     }
   },
   "submit": {
