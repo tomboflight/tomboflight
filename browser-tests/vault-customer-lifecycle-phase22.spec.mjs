@@ -366,3 +366,166 @@ test("Vault PDF downloads respect revoked access", async ({ page }) => {
   await expect(page.locator("[data-vault-family-status]")).toHaveText(detail);
   expect(downloads).toHaveLength(0);
 });
+
+async function openTestHousehold(page) {
+  await seedCustomerSession(page);
+  await installVaultRoutes(page);
+  await page.route("**/families/", (route) => route.fulfill({ json: [
+    { _id: "family-vault-1", family_name: "First family" },
+    { _id: "family-vault-2", family_name: "Second family" },
+  ] }));
+  await page.route("**/families/family-vault-2/graph", (route) =>
+    route.fulfill({ json: { members: [] } }));
+  await page.goto("/vault-upload.html?family_id=family-vault-1", { waitUntil: "networkidle" });
+  await expect(page.locator("[data-vault-page-status]")).toContainText("Household Vault ready");
+}
+
+test("switching families clears old file controls, previews and pending uploads", async ({ page }) => {
+  await openTestHousehold(page);
+  await page.locator("[data-vault-load-uploads]").click();
+  const card = page.locator("[data-vault-upload-card]");
+  await expect(card.locator("[data-delete-upload-id]")).toBeVisible();
+  const image = card.locator("[data-vault-secure-image-id]");
+  await expect(image).toHaveAttribute("src", /^blob:/);
+  const objectUrl = await image.getAttribute("src");
+  await page.evaluate(() => {
+    const revoke = URL.revokeObjectURL.bind(URL);
+    window.revokedPreviewUrls = [];
+    URL.revokeObjectURL = (url) => {
+      window.revokedPreviewUrls.push(url);
+      revoke(url);
+    };
+  });
+  await page.locator("[data-vault-member-select]").selectOption("member-vault-1");
+  await page.locator("input[name=vault_file]").setInputFiles({
+    name: "first.png", mimeType: "image/png", buffer: ONE_PIXEL_PNG,
+  });
+  await page.locator("input[name=authority_attested]").check();
+  await page.locator("[data-vault-family-select]").selectOption("family-vault-2");
+  await expect(card).toHaveCount(0);
+  await expect(page.locator("input[name=vault_file]")).toHaveValue("");
+  await expect(page.locator("input[name=authority_attested]")).not.toBeChecked();
+  await expect(page.locator("[data-vault-member-select] option")).toHaveCount(1);
+  expect(await page.evaluate(() => window.revokedPreviewUrls)).toContain(objectUrl);
+  await page.locator("[data-vault-load-family]").click();
+  await expect(page.locator("[data-vault-family-status]")).toContainText("0 member(s)");
+  await expect(page.locator("[data-delete-upload-id]")).toHaveCount(0);
+});
+
+test("a delayed file list cannot repopulate a different family", async ({ page }) => {
+  await openTestHousehold(page);
+  const first = "**/uploads/vault/family/family-vault-1?*";
+  let release;
+  const ready = new Promise((resolve) => { release = resolve; });
+  await page.route(first, async (route) => {
+    await ready;
+    await route.fallback();
+  });
+  const requested = page.waitForRequest(first);
+  await page.locator("[data-vault-load-uploads]").click();
+  await requested;
+  await page.locator("[data-vault-family-select]").selectOption("family-vault-2");
+  await page.locator("[data-vault-load-family]").click();
+  const status = page.locator("[data-vault-family-status]");
+  await expect(status).toContainText("0 member(s)");
+  const response = page.waitForResponse(first);
+  release();
+  await (await response).finished();
+  await page.waitForLoadState("networkidle");
+  await expect(status).toContainText("0 member(s)");
+  await expect(page.locator("[data-vault-upload-card]")).toHaveCount(0);
+});
+
+test("scheduling a file clears the reveal date when upload resets to immediate release", async ({ page }) => {
+  await openTestHousehold(page);
+  await page.route("**/uploads/private-media", (route) => route.fulfill({ json: {
+    upload_status: { state: "ready", scan_status: "clean", download_ready: true },
+  } }));
+  await page.locator("select[name=asset_type]").selectOption("vault_photo");
+  await page.locator("input[name=vault_file]").setInputFiles({
+    name: "scheduled.png", mimeType: "image/png", buffer: ONE_PIXEL_PNG,
+  });
+  await page.locator("input[name=authority_attested]").check();
+  await page.locator("input[name=consent_attested]").check();
+  const timing = page.locator("select[name=release_state]");
+  const date = page.locator("input[name=reveal_at]");
+  await timing.selectOption("scheduled");
+  await date.fill("2099-06-01T12:00");
+  await page.locator("[data-vault-upload-submit]").click();
+  await expect(page.locator("[data-vault-upload-status]")).toContainText("Vault file stored");
+  await expect(timing).toHaveValue("released");
+  await expect(date).toBeHidden();
+  await expect(date).toHaveValue("");
+  await expect(date).toHaveJSProperty("required", false);
+});
+
+// Build files in the test browser so large boundary fixtures never leave the page.
+async function selectSizedFile(input, size, name = "sample.png", type = "image/png") {
+  await input.evaluate((element, data) => {
+    const files = new DataTransfer();
+    files.items.add(new File([new Uint8Array(data.size)], data.name, { type: data.type }));
+    element.files = files.files;
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  }, { size, name, type });
+}
+
+test("new uploads apply the size limit for the asset type and reject mismatched formats", async ({ page }) => {
+  await openTestHousehold(page);
+  const mib = 1024 * 1024;
+  const file = page.locator("input[name=vault_file]");
+  const asset = page.locator("select[name=asset_type]");
+  const submit = page.locator("[data-vault-upload-submit]");
+  const status = page.locator("[data-vault-upload-status]");
+  // In-range files must reach the consent check. Neither acknowledgement is supplied.
+  for (const [kind, max, filename, mime] of [
+    ["vault_photo", 10, "photo.PNG", "image/png"],
+    ["vault_document", 25, "scan.png", "image/png"],
+    ["vault_document", 25, "scan.pdf", "application/pdf"],
+    ["private_voice_message", 25, "voice.wav", "audio/wav"],
+    ["private_video_message", 25, "clip.webm", "video/webm"],
+  ]) {
+    await asset.selectOption(kind);
+    await selectSizedFile(file, max * mib, filename, mime);
+    await submit.click();
+    await expect(status).toContainText("both acknowledgements");
+    await selectSizedFile(file, max * mib + 1, filename, mime);
+    await submit.click();
+    await expect(status).toContainText(max + " MiB");
+  }
+  await asset.selectOption("vault_photo");
+  await selectSizedFile(file, 32, "photo.jpg", "image/png");
+  await submit.click();
+  await expect(status).toContainText("extension does not match");
+  await selectSizedFile(file, 32, "photo.bmp", "image/bmp");
+  await submit.click();
+  await expect(status).toContainText("photo, PDF, audio or video");
+});
+
+test("replacement validation uses the original asset type even for image documents", async ({ page }) => {
+  await openTestHousehold(page);
+  const items = ["vault_photo", "vault_document"].map((asset_type) => ({
+    id: asset_type, asset_type, content_type: "image/png",
+    permissions: { can_replace: true }, privacy_scope: "private_to_owner",
+  }));
+  await page.route("**/uploads/vault/family/family-vault-1?*", (route) =>
+    route.fulfill({ json: { items } }));
+  await page.locator("[data-vault-load-uploads]").click();
+  const photo = page.locator('[data-replacement-file-for="vault_photo"]');
+  const document = page.locator('[data-replacement-file-for="vault_document"]');
+  const status = page.locator("[data-vault-replacement-status]");
+  const mib = 1024 * 1024;
+  const prompts = [];
+  page.on("dialog", async (dialog) => {
+    prompts.push(dialog.message());
+    await dialog.dismiss();
+  });
+  await selectSizedFile(photo, 10 * mib + 1);
+  await expect(status).toContainText("10 MiB");
+  await selectSizedFile(photo, 64, "sample.pdf", "application/pdf");
+  await expect(status).toContainText("Protected photos");
+  await selectSizedFile(document, 25 * mib + 1);
+  await expect(status).toContainText("25 MiB");
+  await selectSizedFile(document, 10 * mib + 1);
+  await expect(status).toContainText("Replacement canceled");
+  expect(prompts).toHaveLength(1);
+});
