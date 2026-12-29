@@ -1,33 +1,24 @@
+"""Read-only Legacy Plus household workspace audit.
+
+Supply MONGO_URI (with read-only credentials), MONGO_DB_NAME and
+WORKSPACE_AUDIT_TARGET_JSON through a private environment. The JSON object
+must contain email, project_id, family_root_id, household_id and intake_id
+as non-empty strings. There are no default accounts, projects or databases.
+Do not commit configuration, print raw documents, or pass credentials on the
+command line. This check reads metadata only and never invokes repair services.
 """
-Read-only dry-run audit script for Larry Robinson's workspace integrity.
-
-Usage:
-    MONGO_URI="mongodb+srv://..." PYTHONPATH=backend python backend/scripts/audit_larry_workspace_integrity.py
-
-Environment variables:
-    MONGO_URI        MongoDB connection string (required)
-    MONGO_DB_NAME    Database name (default: tomboflight)
-    DRY_RUN          Set to "false" to allow future repair extensions (default: true — always read-only here)
-
-This script performs NO writes. It is strictly read-only.
-All findings are reported as PASS / FAIL / WARNING with evidence and suggested fixes.
-"""
-
 from __future__ import annotations
 
+import json
 import os
-import sys
+import re
+from dataclasses import dataclass
 from typing import Any
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
+from bson import ObjectId
+from pymongo import MongoClient
+from pymongo.errors import OperationFailure
 
-TARGET_EMAIL = "larrycr27@gmail.com"
-EXPECTED_PROJECT_ID = "69c0402387082765345cff8c"
-EXPECTED_FAMILY_ROOT_ID = "69bf98b54c5cb5a4236446dd"
-EXPECTED_HOUSEHOLD_ID = "69c0402387082765345cff8b"
-EXPECTED_INTAKE_ID = "69bf55189e86117b345ec516"
 EXPECTED_PACKAGE_CODE = "legacy_plus"
 EXPECTED_LANE = "household"
 EXPECTED_ROLE = "customer"
@@ -108,511 +99,273 @@ def _ids_match(a: Any, b: Any) -> bool:
     return _str_id(a) == _str_id(b) and _str_id(a) != ""
 
 
-# ---------------------------------------------------------------------------
-# MongoDB connection
-# ---------------------------------------------------------------------------
-
-def _connect() -> Any:
-    try:
-        from pymongo import MongoClient  # type: ignore[import-untyped]
-    except ImportError:
-        print("ERROR: pymongo is not installed. Install with: pip install pymongo")
-        sys.exit(1)
-
-    mongo_uri = os.environ.get("MONGO_URI", "")
-    if not mongo_uri:
-        print("ERROR: MONGO_URI environment variable is not set.")
-        print("  Usage: MONGO_URI='mongodb+srv://...' python audit_larry_workspace_integrity.py")
-        sys.exit(1)
-
-    db_name = os.environ.get("MONGO_DB_NAME", "tomboflight")
-    client = MongoClient(mongo_uri, serverSelectionTimeoutMS=10000)
-    try:
-        client.server_info()
-    except Exception as exc:
-        print(f"ERROR: Cannot connect to MongoDB: {exc}")
-        sys.exit(1)
-
-    return client[db_name]
+@dataclass(frozen=True, repr=False)
+class Target:
+    email: str
+    project_id: str
+    family_root_id: str
+    household_id: str
+    intake_id: str
 
 
-# ---------------------------------------------------------------------------
-# Audit functions
-# ---------------------------------------------------------------------------
+def _configuration() -> tuple[str, str, Target]:
+    uri = os.environ.get("MONGO_URI", "").strip()
+    database = os.environ.get("MONGO_DB_NAME", "").strip()
+    if not uri or not database or os.environ.get("DRY_RUN", "true").strip().lower() not in {"true", "1"}:
+        raise ValueError("Missing database configuration or invalid read-only mode")
+    values = json.loads(os.environ.get("WORKSPACE_AUDIT_TARGET_JSON", ""))
+    if not isinstance(values, dict) or set(values) != set(Target.__annotations__):
+        raise ValueError("Expected an explicit workspace target")
+    if not all(isinstance(value, str) and value.strip() for value in values.values()):
+        raise ValueError("Target values must be non-empty strings")
+    values = {key: value.strip() for key, value in values.items()}
+    values["email"] = values["email"].lower()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+", values["email"]) or any(
+        not re.fullmatch(r"[\w-]{1,128}", value) for key, value in values.items() if key != "email"
+    ):
+        raise ValueError("Invalid workspace target")
+    return uri, database, Target(**values)
 
-def audit_user(db: Any) -> dict[str, Any] | None:
-    print("\n--- USERS ---")
-    users = db["users"]
-    user = users.find_one({"email": TARGET_EMAIL})
-    if user is None:
-        _fail("User document exists", f"No user found with email={TARGET_EMAIL}", "users",
-              "Verify email spelling; check if user registered under different address")
+
+def _candidates(value: str) -> dict[str, list[Any]]:
+    return {"$in": [value, ObjectId(value)] if ObjectId.is_valid(value) else [value]}
+
+
+def _document_id(value: str) -> dict[str, Any]:
+    return {"$or": [{"_id": _candidates(value)}, {"id": _candidates(value)}]}
+
+
+def _one(db: Any, collection: str, query: dict, fields: str) -> dict | None:
+    records = list(db[collection].find(query, dict.fromkeys(fields.split(), 1)).limit(2))
+    if len(records) != 1:
+        _fail(f"One matching record in {collection}", "Record is missing or ambiguous", collection)
         return None
+    _pass(f"One matching record in {collection}", "Confirmed", collection)
+    return records[0]
 
-    user_id = _str_id(user.get("_id") or user.get("id"))
-    _pass("User document exists", f"_id={user_id}", "users")
 
+_OWNER_FIELDS = "owner_user_id owner_id user_id owner_email email"
+
+
+def _matches_owner(record: dict, user: dict) -> bool:
+    # An email match must never override another user's identifier.
+    owner_ids = [record.get(key) for key in ("owner_user_id", "owner_id", "user_id") if record.get(key)]
+    emails = [str(record[key]).strip().lower() for key in ("owner_email", "email") if record.get(key)]
+    return bool(owner_ids or emails) and all(
+        _ids_match(value, user.get("_id") or user.get("id")) for value in owner_ids
+    ) and all(value == user["email"] for value in emails)
+
+
+def audit_user(db: Any, target: Target) -> dict | None:
+    flags = ("is_admin", "is_superadmin", "super_admin", "is_staff")
+    user = _one(db, "users", {"email": target.email},
+                "id email role access_tier billing_customer_id stripe_customer_id " + " ".join(flags))
+    if user is None:
+        return None
     role = user.get("role") or user.get("access_tier") or ""
-    if role.lower() in (EXPECTED_ROLE, "user"):
-        _pass("User role is customer", f"role={role!r}", "users")
-    else:
-        _fail("User role is customer", f"role={role!r} — expected 'customer'", "users",
-              "Do NOT elevate role. Investigate why role is set incorrectly.")
-
-    for admin_flag in ("is_admin", "is_superadmin", "super_admin", "is_staff"):
-        if user.get(admin_flag):
-            _fail(f"User does not have admin flag {admin_flag!r}",
-                  f"{admin_flag}={user.get(admin_flag)!r}", "users",
-                  "Remove admin flag from user document — customer must remain customer-only")
-
+    if role.lower() not in (EXPECTED_ROLE, "user") or any(user.get(flag) for flag in flags):
+        _fail("Customer role without admin privileges", "Unexpected role or elevated access flag", "users")
+        return None
+    _pass("Customer role without admin privileges", "Confirmed", "users")
     return user
 
 
-def audit_orders(db: Any, user: dict[str, Any]) -> dict[str, Any] | None:
-    print("\n--- ORDERS ---")
-    orders = db["orders"]
-    user_id = _str_id(user.get("_id") or user.get("id"))
-    email = user.get("email", "")
-
-    paid_orders = list(orders.find(
-        {"$or": [{"user_id": user_id}, {"email": email}], "status": "paid"}
-    ))
-
-    if not paid_orders:
-        _fail("Paid order exists for user", f"No paid orders found for user_id={user_id} / email={email}",
-              "orders",
-              "If order exists with wrong user_id, link it. If order is pending, confirm payment with Stripe.")
-        return None
-
-    if len(paid_orders) > 1:
-        legacy_plus_orders = [o for o in paid_orders if _normalize_package_code(o) == EXPECTED_PACKAGE_CODE]
-        if len(legacy_plus_orders) > 1:
-            _warn("No duplicate paid orders for same package",
-                  f"Found {len(legacy_plus_orders)} paid orders with package_code=legacy_plus",
-                  "orders",
-                  "Deduplicate orders if multiple exist for same project; keep only canonical order")
-        else:
-            _pass("No duplicate paid orders for same package",
-                  f"Found {len(paid_orders)} total paid orders, 1 legacy_plus order", "orders")
-
-    order = paid_orders[0]
-    order_id = _str_id(order.get("_id"))
-    package_code = _normalize_package_code(order)
-
-    if package_code == EXPECTED_PACKAGE_CODE:
-        _pass("Order package code is legacy_plus", f"package_code={package_code!r}", "orders")
-    else:
-        _fail("Order package code is legacy_plus", f"package_code={package_code!r}", "orders",
-              f"Update order document: set package_code='legacy_plus' (current: {package_code!r})")
-
-    order_project_id = _str_id(order.get("project_id"))
-    if _ids_match(order_project_id, EXPECTED_PROJECT_ID):
-        _pass("Order links to correct project_id", f"order.project_id={order_project_id}", "orders")
-    elif order_project_id:
-        _warn("Order project_id matches expected",
-              f"order.project_id={order_project_id!r} ≠ expected={EXPECTED_PROJECT_ID!r}",
-              "orders",
-              "Verify which project is canonical for Larry; update order.project_id if mismatched")
-    else:
-        _warn("Order has project_id", "order.project_id is missing", "orders",
-              "Set order.project_id to link order to Larry's project")
-
-    return order
-
-
-def audit_project(db: Any, user: dict[str, Any], order: dict[str, Any] | None) -> dict[str, Any] | None:
-    print("\n--- PROJECTS ---")
-    projects = db["projects"]
-    user_id = _str_id(user.get("_id") or user.get("id"))
-
-    project = projects.find_one({"_id": EXPECTED_PROJECT_ID}) or \
-              projects.find_one({"id": EXPECTED_PROJECT_ID}) or \
-              projects.find_one({"owner_id": user_id})
-
+def audit_project(db: Any, target: Target, user: dict) -> dict | None:
+    project = _one(db, "projects", _document_id(target.project_id),
+                   "id household_id family_id intake_submission_id project_lane " + _OWNER_FIELDS)
     if project is None:
-        _fail("Project document exists", f"No project found for project_id={EXPECTED_PROJECT_ID} or owner_id={user_id}",
-              "projects",
-              "Verify project was created during intake; check if project_id is stored as ObjectId vs string")
         return None
-
-    project_id = _str_id(project.get("_id") or project.get("id"))
-    _pass("Project document exists", f"project._id={project_id}", "projects")
-
-    if _ids_match(project_id, EXPECTED_PROJECT_ID):
-        _pass("Project ID matches expected", f"project_id={project_id}", "projects")
-    else:
-        _warn("Project ID matches expected",
-              f"Found project_id={project_id!r} — expected {EXPECTED_PROJECT_ID!r}",
-              "projects",
-              "Verify which project_id is authoritative; update workspace references if needed")
-
-    owner_id = _str_id(project.get("owner_id") or project.get("user_id"))
-    if _ids_match(owner_id, user_id):
-        _pass("Project owner matches user", f"project.owner_id={owner_id}", "projects")
-    else:
-        _warn("Project owner matches user",
-              f"project.owner_id={owner_id!r} vs user._id={user_id!r}",
-              "projects",
-              "Verify co-owner/member access; Larry may be a member rather than direct owner")
-
-    household_id = _str_id(project.get("household_id"))
-    if _ids_match(household_id, EXPECTED_HOUSEHOLD_ID):
-        _pass("Project household_id matches expected", f"household_id={household_id}", "projects")
-    elif household_id:
-        _warn("Project household_id matches expected",
-              f"project.household_id={household_id!r} ≠ expected={EXPECTED_HOUSEHOLD_ID!r}",
-              "projects",
-              "Verify household was correctly linked during provisioning")
-    else:
-        _warn("Project has household_id", "project.household_id is missing", "projects",
-              "Set project.household_id during workspace provisioning")
-
+    if not _matches_owner(project, user):
+        _fail("Project belongs to the selected user", "Owner mismatch or missing ownership", "projects")
+        return None
+    if not _ids_match(project.get("household_id"), target.household_id):
+        _fail("Project household matches", "Household mismatch or missing household", "projects")
+        return None
+    if project.get("project_lane") and project["project_lane"] != EXPECTED_LANE:
+        _fail("Household project lane", "Unexpected project lane", "projects")
+        return None
+    _pass("Project owner and household match", "Confirmed", "projects")
     return project
 
 
-def audit_family(db: Any, project: dict[str, Any] | None) -> dict[str, Any] | None:
-    print("\n--- FAMILIES ---")
-    families = db["families"]
-    if project is None:
-        _warn("Family audit skipped", "No project found; skipping family audit", "families")
-        return None
-
-    family = families.find_one({"_id": EXPECTED_FAMILY_ROOT_ID}) or \
-              families.find_one({"id": EXPECTED_FAMILY_ROOT_ID})
-
-    if family is None:
-        project_family_id = _str_id(project.get("family_id"))
-        if project_family_id:
-            family = families.find_one({"_id": project_family_id}) or \
-                     families.find_one({"id": project_family_id})
-
-    if family is None:
-        _fail("Family document exists", f"No family found for family_root_id={EXPECTED_FAMILY_ROOT_ID}",
-              "families",
-              "Verify family was created during intake; check family_id linkage in project document")
-        return None
-
-    family_id = _str_id(family.get("_id") or family.get("id"))
-    _pass("Family document exists", f"family._id={family_id}", "families")
-
-    project_family_id = _str_id(project.get("family_id"))
-    if _ids_match(family_id, project_family_id) or _ids_match(family_id, EXPECTED_FAMILY_ROOT_ID):
-        _pass("Family links to project", f"family_id={family_id}", "families")
-    else:
-        _warn("Family links to project",
-              f"family._id={family_id!r} vs project.family_id={project_family_id!r}",
-              "families",
-              "Update project.family_id or family.project_id to ensure consistent linkage")
-
-    return family
-
-
-def audit_entitlements(db: Any, project: dict[str, Any] | None) -> None:
-    print("\n--- PROJECT_ENTITLEMENTS ---")
-    if project is None:
-        _warn("Entitlement audit skipped", "No project found; skipping entitlement audit",
-              "project_entitlements")
-        return
-
-    project_id = _str_id(project.get("_id") or project.get("id"))
-    entitlements_coll = db["project_entitlements"]
-
-    ent = entitlements_coll.find_one(
-        {"$or": [
-            {"project_id": project_id},
-            {"project_id": EXPECTED_PROJECT_ID},
-        ], "status": "active"}
-    )
-
-    if ent is None:
-        _fail("Active project_entitlements record exists",
-              f"No active entitlement for project_id={project_id}",
-              "project_entitlements",
-              "Run entitlement provisioning for this project; do NOT use bulk repair — scope to this project only")
-        return
-
-    ent_id = _str_id(ent.get("_id"))
-    _pass("Active project_entitlements record exists", f"entitlement._id={ent_id}", "project_entitlements")
-
-    package_code = _normalize_package_code(ent)
-    if package_code == EXPECTED_PACKAGE_CODE:
-        _pass("Entitlement package_code is legacy_plus", f"package_code={package_code!r}",
-              "project_entitlements")
-    else:
-        _fail("Entitlement package_code is legacy_plus",
-              f"package_code={package_code!r} — expected 'legacy_plus'",
-              "project_entitlements",
-              "Update entitlement.package_code to 'legacy_plus'; dry-run first")
-
-    for flag in REQUIRED_ENTITLEMENTS_TRUE:
-        val = ent.get(flag)
-        if val is True:
-            _pass(f"Entitlement {flag} is true", f"{flag}=True", "project_entitlements")
-        elif val is False:
-            _fail(f"Entitlement {flag} is true",
-                  f"{flag}=False",
-                  "project_entitlements",
-                  f"Set {flag}=True in entitlement record for legacy_plus; dry-run first")
-        else:
-            _warn(f"Entitlement {flag} present",
-                  f"{flag} is missing or null: {val!r}",
-                  "project_entitlements",
-                  f"Set {flag}=True in entitlement record for legacy_plus")
-
-    household_vault = ent.get("can_use_household_vault")
-    if household_vault is True:
-        _pass("Entitlement can_use_household_vault is true", "can_use_household_vault=True",
-              "project_entitlements")
-    else:
-        _warn("Entitlement can_use_household_vault",
-              f"can_use_household_vault={household_vault!r}",
-              "project_entitlements",
-              "Ensure vault entitlement is provisioned for legacy_plus")
-
-
-def audit_intake(db: Any, user: dict[str, Any]) -> None:
-    print("\n--- INTAKE_SUBMISSIONS ---")
-    user_id = _str_id(user.get("_id") or user.get("id"))
-    email = user.get("email", "")
-    intake_coll = db["intake_submissions"]
-
-    intake = intake_coll.find_one({"_id": EXPECTED_INTAKE_ID}) or \
-             intake_coll.find_one({"id": EXPECTED_INTAKE_ID}) or \
-             intake_coll.find_one({"$or": [{"user_id": user_id}, {"email": email}]})
-
-    if intake is None:
-        _warn("Intake submission exists",
-              f"No intake submission found for id={EXPECTED_INTAKE_ID} or user_id={user_id}",
-              "intake_submissions",
-              "Verify intake was submitted; check if intake_id references are correct")
-        return
-
-    intake_id = _str_id(intake.get("_id") or intake.get("id"))
-    _pass("Intake submission exists", f"intake._id={intake_id}", "intake_submissions")
-
-    intake_status = intake.get("status") or intake.get("review_status") or ""
-    approved_statuses = ("approved", "completed", "delivered", "active", "provisioned")
-    if intake_status.lower() in approved_statuses:
-        _pass("Intake status is approved/completed", f"status={intake_status!r}", "intake_submissions")
-    else:
-        _warn("Intake status is approved/completed",
-              f"status={intake_status!r}",
-              "intake_submissions",
-              "Review intake status; must be approved/completed for full workspace access")
-
-
-def audit_members(db: Any, project: dict[str, Any] | None, user: dict[str, Any]) -> None:
-    print("\n--- PROJECT_MEMBERS ---")
-    if project is None:
-        _warn("Project member audit skipped", "No project", "project_members")
-        return
-
-    project_id = _str_id(project.get("_id") or project.get("id"))
-    user_id = _str_id(user.get("_id") or user.get("id"))
-    email = user.get("email", "")
-    members_coll = db["project_members"]
-
-    members = list(members_coll.find(
-        {"$or": [{"project_id": project_id}, {"project_id": EXPECTED_PROJECT_ID}]}
-    ))
-    _pass(f"Project members found ({len(members)} records)",
-          f"project_id={project_id}, member count={len(members)}", "project_members")
-
-    larry_member = next(
-        (m for m in members if _str_id(m.get("user_id")) == user_id or m.get("email") == email),
-        None
-    )
-    if larry_member:
-        role = larry_member.get("role") or larry_member.get("member_role") or "unknown"
-        _pass("Larry is a project member", f"member.role={role!r}", "project_members")
-    else:
-        _warn("Larry is a project member",
-              f"Larry not found in project_members for project_id={project_id}",
-              "project_members",
-              "Add Larry as billing_owner member; verify owner access uses fallback path")
-
-    active_statuses = {"active", "pending", "invited", "accepted"}
-    active_roles = {"billing_owner", "owner", "co_owner", "member", "invited_member"}
-    active_members = [
-        m for m in members
-        if (m.get("status") or "active").lower() in active_statuses
-        or (m.get("role") or m.get("member_role") or "").lower() in active_roles
+def audit_orders(db: Any, target: Target, user: dict) -> dict | None:
+    fields = "project_id package_slug package_code status item_type " + _OWNER_FIELDS
+    orders = db["orders"].find({"project_id": _candidates(target.project_id)},
+                               dict.fromkeys(fields.split(), 1)).sort("created_at", -1)
+    paid = [
+        order for order in orders
+        if str(order.get("status")).lower() in {"paid", "complete", "completed", "succeeded"}
+        and str(order.get("item_type") or "package").lower() == "package"
+        and _matches_owner(order, user)
     ]
-    _pass(f"Active member count ({len(active_members)})",
-          f"{len(active_members)} active member(s)", "project_members")
-
-
-def audit_uploads(db: Any, project: dict[str, Any] | None, user: dict[str, Any]) -> None:
-    print("\n--- UPLOADS ---")
-    if project is None:
-        _warn("Upload audit skipped", "No project", "uploads")
-        return
-
-    project_id = _str_id(project.get("_id") or project.get("id"))
-    user_id = _str_id(user.get("_id") or user.get("id"))
-    uploads_coll = db["uploads"]
-
-    all_uploads = list(uploads_coll.find(
-        {"$or": [{"project_id": project_id}, {"uploader_id": user_id}]}
-    ))
-    by_category: dict[str, int] = {}
-    for u in all_uploads:
-        cat = u.get("upload_type") or u.get("category") or u.get("file_category") or "unknown"
-        by_category[cat] = by_category.get(cat, 0) + 1
-
-    _pass(f"Upload count ({len(all_uploads)} total)", str(by_category), "uploads")
-
-    vault_uploads = by_category.get("vault", 0) + by_category.get("private_media", 0) + by_category.get("household_vault", 0)
-    _pass(f"Vault upload count ({vault_uploads})", f"vault/private_media uploads: {vault_uploads}", "uploads")
-
-
-def audit_certificates(db: Any, project: dict[str, Any] | None) -> None:
-    print("\n--- ISSUED_CERTIFICATES ---")
-    if project is None:
-        _warn("Certificate audit skipped", "No project", "issued_certificates")
-        return
-
-    project_id = _str_id(project.get("_id") or project.get("id"))
-    certs_coll = db["issued_certificates"]
-    certs = list(certs_coll.find({"project_id": {"$in": [project_id, EXPECTED_PROJECT_ID]}}))
-    _pass(f"Certificate count ({len(certs)})", f"{len(certs)} certificate(s) on file", "issued_certificates")
-
-
-def audit_billing(db: Any, user: dict[str, Any]) -> None:
-    print("\n--- BILLING / STRIPE ---")
-    billing_customer_id = user.get("billing_customer_id") or user.get("stripe_customer_id")
-    if billing_customer_id:
-        _pass("Billing customer_id present on user", f"billing_customer_id={billing_customer_id!r}", "users")
+    if not paid:
+        _fail("Paid package order for this project and owner", "No matching paid order", "orders")
+        return None
+    if sum(_normalize_package_code(order) == EXPECTED_PACKAGE_CODE for order in paid) > 1:
+        _warn("Unique paid package order", "Multiple paid orders for the same package", "orders")
+    if _normalize_package_code(paid[0]) != EXPECTED_PACKAGE_CODE:
+        _fail("Latest paid package order is Legacy Plus", "Package mismatch", "orders")
     else:
-        _warn("Billing customer_id present on user",
-              "billing_customer_id is not set on user document",
-              "users",
-              "This is not a blocker for portal access. Stripe customer is created on first setup-intent call. "
-              "If billing page shows errors, check that billing_service.py creates customer on setup-intent.")
+        _pass("Latest paid package order is Legacy Plus", "Confirmed", "orders")
+    return paid[0]
 
 
-def audit_objectid_string_risks(db: Any, project: dict[str, Any] | None, order: dict[str, Any] | None) -> None:
-    print("\n--- OBJECTID / STRING INTEROPERABILITY ---")
-    if project is None:
-        _warn("ObjectId audit skipped", "No project document to check", "projects")
+def audit_family(db: Any, target: Target, project: dict) -> bool:
+    if not _ids_match(project.get("family_id"), target.family_root_id):
+        _fail("Family root matches project", "Family link is missing or inconsistent", "projects")
+        return False
+    family = _one(db, "families", _document_id(target.family_root_id), "project_id")
+    if family is None:
+        return False
+    if family.get("project_id") and not _ids_match(family["project_id"], target.project_id):
+        _fail("Family belongs to the project", "Project mismatch", "families")
+        return False
+    _pass("Family root matches project", "Confirmed", "families")
+    return True
+
+
+def audit_entitlements(db: Any, target: Target) -> None:
+    collection = "project_entitlements"
+    flags = [*REQUIRED_ENTITLEMENTS_TRUE, "can_use_household_vault"]
+    ent = _one(db, collection, {"project_id": _candidates(target.project_id), "status": "active"},
+               "package_code package_slug package_lane resolved_entitlements " + " ".join(flags))
+    if ent is None:
         return
-
-    project_id_raw = project.get("_id")
-    project_id_str = _str_id(project_id_raw)
-
-    if project is not None and order is not None:
-        order_project_id = _str_id(order.get("project_id"))
-        if _ids_match(project_id_str, order_project_id):
-            _pass("Order project_id matches project._id (ObjectId/string safe)",
-                  f"order.project_id={order_project_id!r} matches project._id={project_id_str!r}",
-                  "orders → projects")
+    if _normalize_package_code(ent) != EXPECTED_PACKAGE_CODE or (
+        ent.get("package_lane") and ent["package_lane"] != EXPECTED_LANE
+    ):
+        _fail("Legacy Plus household entitlement", "Package or lane mismatch", collection)
+    else:
+        _pass("Legacy Plus household entitlement", "Confirmed", collection)
+    resolved = ent.get("resolved_entitlements", ent)
+    if not isinstance(resolved, dict):
+        _fail("Resolved entitlement flags", "Invalid entitlement format", collection)
+        return
+    for flag in flags:
+        if resolved.get(flag) is True:
+            _pass(f"Entitlement {flag} is true", "Confirmed", collection)
+        elif resolved.get(flag) is False:
+            _fail(f"Entitlement {flag} is true", "Disabled", collection)
         else:
-            _warn("Order project_id matches project._id",
-                  f"order.project_id={order_project_id!r} vs project._id={project_id_str!r}",
-                  "orders → projects",
-                  "Ensure workspace_access_service._project_id_candidates() handles both ObjectId and string forms")
+            _warn(f"Entitlement {flag} present", "Missing or invalid flag", collection)
 
 
-def audit_viewer_manifest(db: Any, project: dict[str, Any] | None) -> None:
-    print("\n--- VIEWER_MANIFESTS ---")
-    if project is None:
-        _warn("Viewer manifest audit skipped", "No project", "viewer_manifests")
+def audit_intake(db: Any, target: Target, user: dict, project: dict) -> None:
+    if project.get("intake_submission_id") and not _ids_match(project["intake_submission_id"], target.intake_id):
+        _fail("Project intake matches", "Intake mismatch", "projects")
         return
+    intake = _one(db, "intake_submissions", _document_id(target.intake_id),
+                  "project_id household_id family_root_id status review_status " + _OWNER_FIELDS)
+    if intake is None:
+        return
+    if not _matches_owner(intake, user) or any(
+        intake.get(field) and not _ids_match(intake[field], getattr(target, field))
+        for field in ("project_id", "household_id", "family_root_id")
+    ):
+        _fail("Intake belongs to the workspace owner", "Owner or workspace mismatch", "intake_submissions")
+        return
+    status = intake.get("status") or intake.get("review_status") or ""
+    if status.lower() in {"approved", "completed", "delivered", "active", "provisioned",
+                          "build_ready", "in_production", "qa_review", "client_review"}:
+        _pass("Intake approved or in progress", "Confirmed", "intake_submissions")
+    else:
+        _warn("Intake approved or in progress", "Check intake status", "intake_submissions")
 
-    project_id = _str_id(project.get("_id") or project.get("id"))
+
+def audit_members(db: Any, target: Target, user: dict) -> None:
+    members = list(db["project_members"].find({"project_id": _candidates(target.project_id)},
+                                             {"user_id": 1, "email": 1, "status": 1}))
+    active = [m for m in members if (m.get("status") or "active").lower() in {"active", "accepted"}]
+    _pass(f"Project members ({len(active)} active of {len(members)})", "Metadata only", "project_members")
+    if not any(_matches_owner(m, user) for m in active):
+        _warn("Active owner membership", "Check whether access relies on owner fallback", "project_members")
+
+
+def audit_uploads(db: Any, target: Target) -> None:
+    files = db["uploaded_files"].find({"project_id": _candidates(target.project_id)}, {"category": 1, "_id": 0})
+    total = vault = 0
+    for upload in files:
+        total += 1
+        if upload.get("category") in {"vault", "private_media", "household_vault"}:
+            vault += 1
+    _pass(f"Upload metadata ({vault} vault records of {total})", "File contents untested", "uploaded_files")
+
+
+def audit_certificates(db: Any, target: Target) -> None:
+    query = {"$or": [{"family_id": _candidates(target.family_root_id)}, {"project_id": _candidates(target.project_id)}]}
+    certs = db["issued_certificates"].find(query, {"family_id": 1, "project_id": 1, "_id": 0})
+    count = sum(1 for cert in certs if
+                (not cert.get("project_id") or _ids_match(cert["project_id"], target.project_id)) and
+                (not cert.get("family_id") or _ids_match(cert["family_id"], target.family_root_id)))
+    _pass(f"Certificate count ({count})", "Metadata only", "issued_certificates")
+
+
+def audit_billing(user: dict) -> None:
+    if user.get("billing_customer_id") or user.get("stripe_customer_id"):
+        _pass("Billing profile reference exists", "Provider untested", "users")
+    else:
+        _warn("Billing profile reference exists", "Profile may be created at first setup", "users")
+
+
+def audit_objectid_string_risks(project: dict, order: dict | None) -> None:
+    if order is not None:
+        if _ids_match(order.get("project_id"), project.get("_id") or project.get("id")):
+            _pass("Order project_id matches project._id", "Confirmed", "orders")
+        else:
+            _warn("Order project_id matches project._id", "Check legacy identifier aliases", "orders")
+
+
+def audit_viewer_manifest(db: Any, target: Target) -> None:
     try:
-        manifests_coll = db["viewer_manifests"]
-        manifests = list(manifests_coll.find({"project_id": {"$in": [project_id, EXPECTED_PROJECT_ID]}}))
-        _pass(f"Viewer manifest count ({len(manifests)})",
-              f"{len(manifests)} manifest(s) on file", "viewer_manifests")
-    except Exception:
-        _warn("Viewer manifests collection", "viewer_manifests collection not accessible or missing",
-              "viewer_manifests", "Not a blocker; manifests are optional for private viewer")
+        manifests = db["viewer_manifests"].find({"project_id": _candidates(target.project_id)}, {"_id": 1})
+        count = sum(1 for _ in manifests)
+    except OperationFailure as exc:
+        if exc.code not in {13, 26}:  # Unauthorized or NamespaceNotFound
+            raise
+        _warn("Optional viewer manifests", "Collection unavailable or inaccessible", "viewer_manifests")
+        return
+    _pass(f"Stored viewer manifests ({count})", "Live viewer untested", "viewer_manifests")
 
 
-# ---------------------------------------------------------------------------
-# Report printing
-# ---------------------------------------------------------------------------
-
-def _print_report() -> None:
-    print("\n")
-    print("=" * 120)
-    print("LARRY ROBINSON WORKSPACE INTEGRITY AUDIT — DRY-RUN REPORT")
-    print(f"Target email: {TARGET_EMAIL}")
-    print("=" * 120)
-    print(f"{'STATUS':<10} {'CHECK':<65} {'COLLECTION / FILE':<25} {'EVIDENCE'}")
-    print("-" * 120)
-    for row in _results:
-        status = row["STATUS"]
-        icon = {"PASS": "✅", "FAIL": "❌", "WARNING": "⚠️"}.get(status, "ℹ️")
-        print(f"{icon} {status:<8} {row['CHECK']:<65} {row['COLLECTION / FILE']:<25} {row['EVIDENCE'][:60]}")
-
-    total = len(_results)
-    passes = sum(1 for r in _results if r["STATUS"] == "PASS")
-    fails = sum(1 for r in _results if r["STATUS"] == "FAIL")
-    warnings = sum(1 for r in _results if r["STATUS"] == "WARNING")
-
-    print("=" * 120)
-    print(f"SUMMARY: {total} checks | ✅ {passes} PASS | ❌ {fails} FAIL | ⚠️  {warnings} WARNING")
-    print("=" * 120)
-
-    if fails > 0:
-        print("\n❌ FAILURES (require action before Larry has full portal access):")
-        for row in _results:
-            if row["STATUS"] == "FAIL":
-                print(f"  • [{row['COLLECTION / FILE']}] {row['CHECK']}")
-                print(f"    Evidence: {row['EVIDENCE']}")
-                if row["SUGGESTED FIX"]:
-                    print(f"    Fix: {row['SUGGESTED FIX']}")
-
-    if warnings > 0:
-        print("\n⚠️  WARNINGS (review but may not block access):")
-        for row in _results:
-            if row["STATUS"] == "WARNING":
-                print(f"  • [{row['COLLECTION / FILE']}] {row['CHECK']}")
-                if row["SUGGESTED FIX"]:
-                    print(f"    Fix: {row['SUGGESTED FIX']}")
-
-    print("\n⚠️  REMINDER: This script is READ-ONLY. No data was modified.")
-    print("   To repair data, create a separate dry-run repair script, review it, then apply.")
-
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
-def main() -> None:
-    print("=" * 80)
-    print("TOMB OF LIGHT — LARRY ROBINSON WORKSPACE INTEGRITY AUDIT (DRY-RUN)")
-    print(f"Target: {TARGET_EMAIL}")
-    print("Mode: READ-ONLY — no data will be modified")
-    print("=" * 80)
-
-    db = _connect()
-    print("✅ Connected to MongoDB")
-
-    user = audit_user(db)
+def _audit(db: Any, target: Target) -> None:
+    user = audit_user(db, target)
     if user is None:
-        _print_report()
-        sys.exit(1)
+        return
+    project = audit_project(db, target, user)
+    if project is None:
+        return
+    order = audit_orders(db, target, user)
+    if audit_family(db, target, project):
+        audit_certificates(db, target)
+    audit_entitlements(db, target)
+    audit_intake(db, target, user, project)
+    audit_members(db, target, user)
+    audit_uploads(db, target)
+    audit_billing(user)
+    audit_objectid_string_risks(project, order)
+    audit_viewer_manifest(db, target)
 
-    order = audit_orders(db, user)
-    project = audit_project(db, user, order)
-    audit_family(db, project)
-    audit_entitlements(db, project)
-    audit_intake(db, user)
-    audit_members(db, project, user)
-    audit_uploads(db, project, user)
-    audit_certificates(db, project)
-    audit_billing(db, user)
-    audit_objectid_string_risks(db, project, order)
-    audit_viewer_manifest(db, project)
 
-    _print_report()
-
-    fails = sum(1 for r in _results if r["STATUS"] == "FAIL")
-    sys.exit(1 if fails > 0 else 0)
+def main() -> int:
+    _results.clear()
+    print("Tomb of Light workspace integrity audit (read-only, metadata only)")
+    try:
+        uri, database, target = _configuration()
+    except (ValueError, TypeError):
+        print("Provide MONGO_URI, MONGO_DB_NAME and valid WORKSPACE_AUDIT_TARGET_JSON in read-only mode.")
+        return 1
+    try:
+        with MongoClient(uri, serverSelectionTimeoutMS=10000, retryWrites=False) as client:
+            _audit(client[database], target)
+    except Exception:
+        # Driver errors can include credentials, identifiers or query values.
+        print("Unable to complete the read-only audit. Check the connection, access and record format privately.")
+        return 1
+    failures = sum(row["STATUS"] == "FAIL" for row in _results)
+    warnings = sum(row["STATUS"] == "WARNING" for row in _results)
+    print(f"Checks {len(_results)} | Failures {failures} | Warnings {warnings}")
+    return int(bool(failures))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

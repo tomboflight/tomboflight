@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
+import tempfile
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from bson import ObjectId
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from app.config import settings
 from app.core.package_catalog import get_package
@@ -25,19 +29,6 @@ EXIT_IDENTITY_OR_OWNERSHIP_CONFLICT = 10
 EXIT_CONTENT_ONLY_GAPS = 20
 
 SAFE_ENVIRONMENTS = {"production", "staging", "development"}
-CEO_AUTHORIZATION_SOURCE = "CEO operator confirmation"
-CEO_AUTHORIZED_BY = "Larry Robinson"
-CEO_AUTHORIZATION_DATE = "2026-07-12"
-KEITH_UPGRADE_REASON = "Customer family situation and required household structure changed"
-EXPECTED_LARRY_CANONICAL_MINT = {
-    "token_id": "1",
-    "chain": "base-mainnet",
-    "contract_address": "0x39967cEb7580aB9110b349Ca3a7fe0179b950Ba5",
-    "tx_hash": "0xae659f5c6e2280932fadb4bd6c7b7cd0d37e9d75bde54589be736f32f810de1a",
-    "wallet_address": "0xAdD4567249354c3B54f77313bf874d50179DB479",
-    "mint_record_id": "69cae30f786977dfd046eaef",
-    "version_number": 2,
-}
 
 AUDIT_VERDICT_SAFE_REPAIRS = "AUDIT COMPLETE — SAFE REPAIRS AVAILABLE"
 AUDIT_VERDICT_AUTH_REQUIRED = "AUDIT COMPLETE — BUSINESS AUTHORIZATION REQUIRED"
@@ -63,51 +54,138 @@ class AccountSpec:
     requires_upgrade_evidence: bool = False
 
 
-def account_specs() -> dict[str, AccountSpec]:
+# Package assignments and permitted actions stay in code. Identifying values
+# must come from one operator-provided, owner-only JSON file outside the repo.
+PrivateText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+MongoId = Annotated[str, Field(pattern=r"^[0-9a-f]{24}$")]
+Email = Annotated[str, StringConstraints(strip_whitespace=True, to_lower=True, pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$")]
+Address = Annotated[str, Field(pattern=r"^0x[0-9a-fA-F]{40}$")]
+
+
+class _PrivateModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, hide_input_in_errors=True)
+
+
+class ValidationTarget(_PrivateModel):
+    full_name: PrivateText
+    email: Email
+    user_id: MongoId
+    project_id: MongoId
+    family_id: MongoId
+    household_id: MongoId
+    intake_submission_id: MongoId
+    expected_project_name: PrivateText
+    required_payment_link_id: str = Field(pattern=r"^plink_[A-Za-z0-9]+$")
+
+
+class Prototype(_PrivateModel):
+    project_id: MongoId
+    owner_email: Email
+
+
+class CanonicalMint(_PrivateModel):
+    token_id: str = Field(pattern=r"^[0-9]+$")
+    chain: PrivateText
+    contract_address: Address
+    tx_hash: str = Field(pattern=r"^0x[0-9a-fA-F]{64}$")
+    wallet_address: Address
+    mint_record_id: MongoId
+    version_number: int = Field(gt=0)
+
+
+class UpgradeAuthorization(_PrivateModel):
+    source: Literal["CEO operator confirmation"]
+    authorized_by: PrivateText
+    authorization_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    upgrade_reason: PrivateText
+
+    @field_validator("authorization_date")
+    @classmethod
+    def validate_date(cls, value: str) -> str:
+        date.fromisoformat(value)
+        return value
+
+
+class ValidationInputs(_PrivateModel):
+    environment: Literal["production", "staging", "development"]
+    database_name: PrivateText
+    portrait_owner: ValidationTarget
+    upgraded_household: ValidationTarget
+    legacy_owner: ValidationTarget
+    prototype: Prototype
+    canonical_mint: CanonicalMint
+    upgrade_authorization: UpgradeAuthorization | None = None
+
+    @model_validator(mode="after")
+    def separate_targets(self) -> ValidationInputs:
+        targets = (self.portrait_owner, self.upgraded_household, self.legacy_owner)
+        for field in ("email", "user_id", "project_id", "family_id", "household_id", "intake_submission_id"):
+            if len({getattr(target, field) for target in targets}) != len(targets):
+                raise ValueError("Validation targets must be distinct.")
+        if any(
+            self.prototype.project_id == target.project_id or self.prototype.owner_email == target.email
+            for target in targets
+        ):
+            raise ValueError("Prototype must be separate from validation accounts.")
+        return self
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON keys are not allowed.")
+    return result
+
+
+def _private_path(path: str) -> Path:
+    candidate = Path(path)
+    if path.strip() != path or not candidate.is_absolute() or candidate.is_symlink():
+        raise ValueError("An absolute path to a private file is required.")
+    resolved = candidate.resolve()
+    if resolved.is_relative_to(Path(__file__).resolve().parents[2]):
+        raise ValueError("Store private files outside the repository.")
+    if resolved.exists() and not resolved.is_file():
+        raise ValueError("Use a regular file.")
+    return resolved
+
+
+def _load_private_config(path: str) -> ValidationInputs:
+    """Open once, check the descriptor before reading, and never log raw input."""
+    private_file = _private_path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(private_file, flags), "r", encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_mode & 0o077
+            or not hasattr(os, "geteuid")
+            or info.st_uid not in {0, os.geteuid()}
+        ):
+            raise ValueError("Use a private, owner-only regular file.")
+        return ValidationInputs.model_validate(json.load(handle, object_pairs_hook=_unique_keys))
+
+
+def account_specs(config: ValidationInputs) -> dict[str, AccountSpec]:
     return {
-        "jennifer_wood": AccountSpec(
-            key="jennifer_wood",
-            full_name="Jennifer Wood",
-            email="queenjwood@gmail.com",
-            user_id="69c5c8db3bb71c27eee96ec6",
-            project_id="69c5d5023bb71c27eee96ed5",
-            family_id="69c5d5023bb71c27eee96ed3",
-            household_id="69c5d5023bb71c27eee96ed4",
-            intake_submission_id="69c5d3b83bb71c27eee96ed2",
+        "portrait_owner": AccountSpec(
+            key="portrait_owner",
+            **config.portrait_owner.model_dump(),
             expected_package_code="digital_legacy_portrait",
             expected_lane="portrait",
-            expected_project_name="Jennifer Wood Digital Legacy Portrait",
-            required_payment_link_id="plink_1TD4kFHNNHBGJyX52cN1TExj",
         ),
-        "keith_goffigan": AccountSpec(
-            key="keith_goffigan",
-            full_name="Keith Goffigan",
-            email="chief757@outlook.com",
-            user_id="69c5c8493bb71c27eee96ec5",
-            project_id="69c5d6c43bb71c27eee96ed8",
-            family_id="69c5d6c43bb71c27eee96ed6",
-            household_id="69c5d6c43bb71c27eee96ed7",
-            intake_submission_id="69c5d1a83bb71c27eee96ed1",
+        "upgraded_household": AccountSpec(
+            key="upgraded_household",
+            **config.upgraded_household.model_dump(),
             expected_package_code="household_foundation",
             expected_lane="household",
-            expected_project_name="Goffigan Production Build",
-            required_payment_link_id="plink_1TD4kFHNNHBGJyX52cN1TExj",
             original_package_code="digital_legacy_portrait",
             requires_upgrade_evidence=True,
         ),
-        "larry_robinson": AccountSpec(
-            key="larry_robinson",
-            full_name="Larry Robinson",
-            email="larrycr27@gmail.com",
-            user_id="69be17d9c6ef5c9cb36af187",
-            project_id="69c0402387082765345cff8c",
-            family_id="69bf98b54c5cb5a4236446dd",
-            household_id="69c0402387082765345cff8b",
-            intake_submission_id="69bf55189e86117b345ec516",
+        "legacy_owner": AccountSpec(
+            key="legacy_owner",
+            **config.legacy_owner.model_dump(),
             expected_package_code="legacy_plus",
             expected_lane="household",
-            expected_project_name="Larry Robinson Legacy Plus",
-            required_payment_link_id="plink_1TDIEhHNNHBGJyX5TkqKSIwg",
         ),
     }
 
@@ -291,11 +369,11 @@ def _find_upgrade_event(db: Any, spec: AccountSpec) -> dict[str, Any] | None:
     )
 
 
-def _find_larry_mint(db: Any, spec: AccountSpec) -> dict[str, Any] | None:
+def _find_canonical_mint(db: Any, spec: AccountSpec, expected_mint: CanonicalMint) -> dict[str, Any] | None:
     return db["mint_records"].find_one(
         {
             "$or": [
-                {"_id": {"$in": _obj_or_str_candidates(EXPECTED_LARRY_CANONICAL_MINT["mint_record_id"])}},
+                {"_id": {"$in": _obj_or_str_candidates(expected_mint.mint_record_id)}},
                 {
                     "project_id": {"$in": _obj_or_str_candidates(spec.project_id)},
                     "$or": [{"canonical": True}, {"is_canonical": True}],
@@ -584,7 +662,7 @@ def _system_completion_matrix(
         "Correct certificate-generation capability": "Complete" if entitlement is not None else "Missing",
         "Correct review workflow": "Complete" if project is not None else "Missing",
         "Correct delivery workflow": "Complete" if project is not None else "Missing",
-        "Correct mint display where applicable": "Complete" if spec.key != "larry_robinson" or project is not None else "Missing",
+        "Correct mint display where applicable": "Complete" if spec.key != "legacy_owner" or project is not None else "Missing",
         "Cross-account isolation": "Requires customer" if intake is None else "Complete",
     }
 
@@ -607,7 +685,7 @@ def _content_completion_matrix(actual_inventory: list[dict[str, Any]]) -> dict[s
     return matrix
 
 
-def _audit_account(db: Any, spec: AccountSpec) -> dict[str, Any]:
+def _audit_account(db: Any, spec: AccountSpec, expected_mint: CanonicalMint) -> dict[str, Any]:
     user = _find_user(db, spec)
     project = _find_project(db, spec)
     entitlement = _find_entitlement(db, spec) or {}
@@ -654,8 +732,8 @@ def _audit_account(db: Any, spec: AccountSpec) -> dict[str, Any]:
 
     mint = {}
     content_inventory = _content_inventory_for_account(db, spec)
-    if spec.key == "larry_robinson":
-        mint_doc = _find_larry_mint(db, spec)
+    if spec.key == "legacy_owner":
+        mint_doc = _find_canonical_mint(db, spec, expected_mint)
         resolved_wallet, wallet_sources = _extract_wallet_from_mint(mint_doc, project)
         mint = {
             "mint_record_id": _doc_id(mint_doc),
@@ -667,9 +745,9 @@ def _audit_account(db: Any, spec: AccountSpec) -> dict[str, Any]:
             "version_number": (mint_doc or {}).get("version_number"),
             "wallet_field_sources": wallet_sources,
         }
-        for key, expected in EXPECTED_LARRY_CANONICAL_MINT.items():
+        for key, expected in expected_mint.model_dump().items():
             if str(mint.get(key) or "") != str(expected):
-                conflicts.append("unexpected_larry_mint_conflict")
+                conflicts.append("unexpected_canonical_mint_conflict")
                 break
 
     return {
@@ -752,10 +830,8 @@ def _cross_account_conflicts(audits: list[dict[str, Any]]) -> list[str]:
     return sorted(set(conflicts))
 
 
-def _audit_genesis_prototype_separation(db: Any) -> dict[str, Any]:
-    project = _find_by_id(db, "projects", "69b634caf4dfca8ad20b6e47")
-    if project is None:
-        project = db["projects"].find_one({"project_name": "Genesis Prototype"})
+def _audit_genesis_prototype_separation(db: Any, prototype: Prototype) -> dict[str, Any]:
+    project = _find_by_id(db, "projects", prototype.project_id)
     owner_email = str((project or {}).get("owner_email") or "").strip().lower()
     return {
         "project_id": _doc_id(project),
@@ -763,7 +839,7 @@ def _audit_genesis_prototype_separation(db: Any) -> dict[str, Any]:
         "owner_email": owner_email or None,
         "package_code": (project or {}).get("package_code") or (project or {}).get("package_slug"),
         "prototype_key": (project or {}).get("prototype_key"),
-        "separate_from_larry_personal_account": owner_email == "larry.frontend.test2@tomboflight.com",
+        "separate_from_legacy_personal_account": owner_email == prototype.owner_email,
     }
 
 
@@ -962,23 +1038,24 @@ def _apply_one_account(
     }
 
 
-def _record_keith_upgrade_evidence(
+def _record_household_upgrade_evidence(
     db: Any,
     spec: AccountSpec,
     *,
+    authorization: UpgradeAuthorization,
     script_execution_id: str,
     write_log: list[dict[str, Any]],
 ) -> dict[str, Any]:
     existing = _find_upgrade_event(db, spec)
     details = {
-        "authorization_source": CEO_AUTHORIZATION_SOURCE,
-        "authorized_by": CEO_AUTHORIZED_BY,
-        "authorization_date": CEO_AUTHORIZATION_DATE,
+        "authorization_source": authorization.source,
+        "authorized_by": authorization.authorized_by,
+        "authorization_date": authorization.authorization_date,
         "historical_effective_date": None,
         "original_package_code": spec.original_package_code,
         "upgraded_package_code": spec.expected_package_code,
         "upgraded_lane": spec.expected_lane,
-        "upgrade_reason": KEITH_UPGRADE_REASON,
+        "upgrade_reason": authorization.upgrade_reason,
         "additional_payment_requirement": "unknown",
         "coupon_information": "pending Stripe verification",
         "audit_note": "Original transaction preserved; active entitlement upgraded",
@@ -1005,7 +1082,7 @@ def _record_keith_upgrade_evidence(
             operation="insert_one",
             previous_values={},
             new_values={"event_type": "package_upgrade", "details": details},
-            reason="record_ceo_authorized_keith_upgrade_evidence",
+            reason="record_ceo_authorized_household_upgrade_evidence",
         )
         return {"operation": "inserted_upgrade_evidence", "event_id": _doc_id(created)}
     before = dict(existing)
@@ -1024,26 +1101,27 @@ def _record_keith_upgrade_evidence(
         operation="update_one",
         previous_values=previous,
         new_values=new,
-        reason="refresh_ceo_authorized_keith_upgrade_evidence",
+        reason="refresh_ceo_authorized_household_upgrade_evidence",
     )
     return {"operation": "updated_upgrade_evidence", "event_id": _doc_id(existing)}
 
 
-def _normalize_larry_mint_wallet_if_safe(
+def _normalize_canonical_mint_wallet_if_safe(
     db: Any,
     spec: AccountSpec,
     *,
+    expected_mint: CanonicalMint,
     script_execution_id: str,
     write_log: list[dict[str, Any]],
 ) -> dict[str, Any]:
     project = _find_project(db, spec) or {}
-    mint_doc = _find_larry_mint(db, spec)
+    mint_doc = _find_canonical_mint(db, spec, expected_mint)
     if mint_doc is None:
         return {"operation": "skipped", "reason": "mint_record_missing"}
     resolved_wallet, wallet_sources = _extract_wallet_from_mint(mint_doc, project)
     if not resolved_wallet:
         return {"operation": "skipped", "reason": "wallet_source_missing", "sources": wallet_sources}
-    if resolved_wallet != EXPECTED_LARRY_CANONICAL_MINT["wallet_address"]:
+    if resolved_wallet != expected_mint.wallet_address:
         return {
             "operation": "skipped",
             "reason": "wallet_source_mismatch",
@@ -1132,52 +1210,54 @@ def _apply_controlled_repairs(
     db: Any,
     specs: dict[str, AccountSpec],
     *,
+    authorization: UpgradeAuthorization,
     script_execution_id: str,
     write_log: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     repairs: list[dict[str, Any]] = []
 
-    jennifer = specs["jennifer_wood"]
-    j_project = _find_project(db, jennifer)
-    j_membership_before = db["project_members"].find_one(
+    portrait = specs["portrait_owner"]
+    portrait_project = _find_project(db, portrait)
+    portrait_membership_before = db["project_members"].find_one(
         {
-            "project_id": {"$in": _obj_or_str_candidates(jennifer.project_id)},
-            "$or": [{"user_id": jennifer.user_id}, {"email": jennifer.email}],
+            "project_id": {"$in": _obj_or_str_candidates(portrait.project_id)},
+            "$or": [{"user_id": portrait.user_id}, {"email": portrait.email}],
         }
     )
-    if j_project is None:
-        raise RuntimeError("jennifer_wood: project missing for membership repair.")
-    ensure_project_owner_membership(j_project)
-    j_membership_after = db["project_members"].find_one(
+    if portrait_project is None:
+        raise RuntimeError("portrait_owner: project missing for membership repair.")
+    ensure_project_owner_membership(portrait_project)
+    portrait_membership_after = db["project_members"].find_one(
         {
-            "project_id": {"$in": _obj_or_str_candidates(jennifer.project_id)},
-            "$or": [{"user_id": jennifer.user_id}, {"email": jennifer.email}],
+            "project_id": {"$in": _obj_or_str_candidates(portrait.project_id)},
+            "$or": [{"user_id": portrait.user_id}, {"email": portrait.email}],
         }
     )
-    if j_membership_after is None:
-        raise RuntimeError("jennifer_wood: membership repair failed.")
+    if portrait_membership_after is None:
+        raise RuntimeError("portrait_owner: membership repair failed.")
     previous, new = _changed_fields(
-        j_membership_before or {},
-        j_membership_after or {},
+        portrait_membership_before or {},
+        portrait_membership_after or {},
         ["member_role", "status", "project_id", "user_id", "email"],
     )
     _record_write(
         write_log=write_log,
         script_execution_id=script_execution_id,
         collection="project_members",
-        record_id=_doc_id(j_membership_after),
+        record_id=_doc_id(portrait_membership_after),
         operation="service:ensure_project_owner_membership",
         previous_values=previous,
         new_values=new,
-        reason="repair_missing_jennifer_owner_membership",
+        reason="repair_missing_portrait_owner_membership",
     )
-    repairs.append({"account_key": "jennifer_wood", "repair": "owner_membership"})
+    repairs.append({"account_key": "portrait_owner", "repair": "owner_membership"})
 
-    keith = specs["keith_goffigan"]
+    household = specs["upgraded_household"]
     repairs.append(
-        {"account_key": "keith_goffigan", "repair": "upgrade_evidence", **_record_keith_upgrade_evidence(
+        {"account_key": "upgraded_household", "repair": "upgrade_evidence", **_record_household_upgrade_evidence(
             db,
-            keith,
+            household,
+            authorization=authorization,
             script_execution_id=script_execution_id,
             write_log=write_log,
         )}
@@ -1188,8 +1268,8 @@ def _apply_controlled_repairs(
 
 def _collect_apply_blockers(audits: list[dict[str, Any]], cross_account_conflicts: list[str]) -> list[str]:
     repairable_conflicts = {
-        "keith_goffigan:missing_upgrade_evidence",
-        "larry_robinson:unexpected_larry_mint_conflict",
+        "upgraded_household:missing_upgrade_evidence",
+        "legacy_owner:unexpected_canonical_mint_conflict",
     }
     blockers: list[str] = []
     if cross_account_conflicts:
@@ -1232,7 +1312,7 @@ def _apply_operator_authorization(audits: list[dict[str, Any]], operator_authori
     if not _is_authorization_recorded(operator_authorization):
         return
     for audit in audits:
-        if str(audit.get("account_key") or "") != "keith_goffigan":
+        if str(audit.get("account_key") or "") != "upgraded_household":
             continue
         conflicts = list(audit.get("conflicts") or [])
         if "missing_upgrade_evidence" not in conflicts:
@@ -1259,22 +1339,23 @@ def _build_proposed_repairs(
     audits: list[dict[str, Any]],
     specs: dict[str, AccountSpec],
     operator_authorization: dict[str, str],
+    expected_mint: CanonicalMint,
 ) -> list[dict[str, Any]]:
     by_key = {str(item.get("account_key") or ""): item for item in audits}
     repairs: list[dict[str, Any]] = []
 
-    jennifer = by_key.get("jennifer_wood") or {}
-    jennifer_state = jennifer.get("current_state") or {}
-    if (jennifer.get("system_completion_matrix") or {}).get("Correct membership") != "Complete":
+    portrait = by_key.get("portrait_owner") or {}
+    portrait_state = portrait.get("current_state") or {}
+    if (portrait.get("system_completion_matrix") or {}).get("Correct membership") != "Complete":
         repairs.append(
             {
-                "account_key": "jennifer_wood",
+                "account_key": "portrait_owner",
                 "collection": "project_members",
-                "record_ref": f"project:{specs['jennifer_wood'].project_id}|owner:{specs['jennifer_wood'].user_id}",
+                "record_ref": f"project:{specs['portrait_owner'].project_id}|owner:{specs['portrait_owner'].user_id}",
                 "current_value": {
-                    "membership_record_id": jennifer_state.get("membership_record_id"),
-                    "member_role": jennifer_state.get("membership_role"),
-                    "status": jennifer_state.get("membership_status"),
+                    "membership_record_id": portrait_state.get("membership_record_id"),
+                    "member_role": portrait_state.get("membership_role"),
+                    "status": portrait_state.get("membership_status"),
                 },
                 "proposed_value": {"member_role": "billing_owner", "status": "active"},
                 "reason": "create_or_restore_owner_membership_for_project_owner",
@@ -1282,20 +1363,20 @@ def _build_proposed_repairs(
             }
         )
 
-    keith = by_key.get("keith_goffigan") or {}
-    keith_upgrade = keith.get("upgrade") or {}
-    if not keith_upgrade.get("event_id"):
+    household = by_key.get("upgraded_household") or {}
+    household_upgrade = household.get("upgrade") or {}
+    if not household_upgrade.get("event_id"):
         repairs.append(
             {
-                "account_key": "keith_goffigan",
+                "account_key": "upgraded_household",
                 "collection": "finance_events",
-                "record_ref": f"event_type:package_upgrade|project_id:{specs['keith_goffigan'].project_id}|email:{specs['keith_goffigan'].email}",
+                "record_ref": f"event_type:package_upgrade|project_id:{specs['upgraded_household'].project_id}|email:{specs['upgraded_household'].email}",
                 "current_value": None,
                 "proposed_value": {
                     "event_type": "package_upgrade",
-                    "original_package_code": specs["keith_goffigan"].original_package_code,
-                    "upgraded_package_code": specs["keith_goffigan"].expected_package_code,
-                    "upgraded_lane": specs["keith_goffigan"].expected_lane,
+                    "original_package_code": specs["upgraded_household"].original_package_code,
+                    "upgraded_package_code": specs["upgraded_household"].expected_package_code,
+                    "upgraded_lane": specs["upgraded_household"].expected_lane,
                     "historical_effective_date": None,
                 },
                 "reason": "record_ceo_authorized_upgrade_evidence_without_changing_billing_history",
@@ -1303,18 +1384,18 @@ def _build_proposed_repairs(
             }
         )
 
-    larry = by_key.get("larry_robinson") or {}
-    larry_conflicts = list(larry.get("conflicts") or [])
-    mint = larry.get("mint") or {}
-    if "unexpected_larry_mint_conflict" in larry_conflicts:
+    legacy = by_key.get("legacy_owner") or {}
+    legacy_conflicts = list(legacy.get("conflicts") or [])
+    mint = legacy.get("mint") or {}
+    if "unexpected_canonical_mint_conflict" in legacy_conflicts:
         repairs.append(
             {
-                "account_key": "larry_robinson",
+                "account_key": "legacy_owner",
                 "collection": "mint_records",
-                "record_ref": mint.get("mint_record_id") or specs["larry_robinson"].project_id,
+                "record_ref": mint.get("mint_record_id") or specs["legacy_owner"].project_id,
                 "current_value": {"wallet_address": mint.get("wallet_address"), "wallet_field_sources": mint.get("wallet_field_sources")},
                 "proposed_value": {
-                    "wallet_address": EXPECTED_LARRY_CANONICAL_MINT["wallet_address"],
+                    "wallet_address": expected_mint.wallet_address,
                     "metadata_normalization_source": "project.mint_wallet",
                 },
                 "reason": "normalize_wallet_metadata_only_if_required_without_remint",
@@ -1324,9 +1405,9 @@ def _build_proposed_repairs(
     else:
         repairs.append(
             {
-                "account_key": "larry_robinson",
+                "account_key": "legacy_owner",
                 "collection": "mint_records",
-                "record_ref": mint.get("mint_record_id") or specs["larry_robinson"].project_id,
+                "record_ref": mint.get("mint_record_id") or specs["legacy_owner"].project_id,
                 "current_value": {"wallet_address": mint.get("wallet_address"), "wallet_field_sources": mint.get("wallet_field_sources")},
                 "proposed_value": "no_write_required",
                 "reason": "existing_project_mint_wallet_already_satisfies_canonical_mint_display",
@@ -1380,13 +1461,20 @@ def _audit_completion_verdict(audits: list[dict[str, Any]], blockers: list[str])
     return AUDIT_VERDICT_SAFE_REPAIRS
 
 
-def _write_report_if_requested(report: dict[str, Any], path: str) -> None:
-    output_path = str(path or "").strip()
-    if not output_path:
+def _write_report_if_requested(report: dict[str, Any], report_file: Path | None) -> None:
+    if report_file is None:
         return
-    report_file = Path(output_path)
-    report_file.parent.mkdir(parents=True, exist_ok=True)
-    report_file.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
+    report_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Atomic replacement keeps the detailed report owner-only even on reruns.
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=report_file.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(report, handle, indent=2, default=str)
+            handle.write("\n")
+            handle.flush()
+            os.replace(temporary, report_file)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _determine_exit_code(report: dict[str, Any]) -> int:
@@ -1410,9 +1498,10 @@ def main() -> int:
     parser.add_argument("--environment", default="development", help="Execution environment label.")
     parser.add_argument("--database-name", default="", help="Expected Mongo database name.")
     parser.add_argument("--report-path", default="", help="Optional JSON report output path.")
-    parser.add_argument("--operator-authorization-source", default=CEO_AUTHORIZATION_SOURCE)
-    parser.add_argument("--operator-authorized-by", default=CEO_AUTHORIZED_BY)
-    parser.add_argument("--operator-authorization-date", default=CEO_AUTHORIZATION_DATE)
+    parser.add_argument("--private-config", default="", help="Absolute path to owner-only ValidationInputs JSON outside the repository.")
+    parser.add_argument("--operator-authorization-source")
+    parser.add_argument("--operator-authorized-by")
+    parser.add_argument("--operator-authorization-date")
     args = parser.parse_args()
 
     apply_safe, apply_error = validate_apply_mode(
@@ -1427,38 +1516,63 @@ def main() -> int:
         print(json.dumps(rejection, indent=2))
         return EXIT_VALIDATION_ERROR
 
-    specs = account_specs()
+    try:
+        config = _load_private_config(args.private_config)
+        report_file = _private_path(args.report_path) if args.report_path else None
+        if report_file == _private_path(args.private_config):
+            raise ValueError("Report and input paths must differ.")
+    except (OSError, ValueError, RuntimeError):
+        print(json.dumps({"mode": "rejected", "error": (
+            "Supply --private-config as a valid owner-only JSON file outside the repository. "
+            "Use a separate absolute path outside the repository for any report."
+        )}))
+        return EXIT_VALIDATION_ERROR
+
+    expected_db = str(args.database_name or "").strip()
+    if (expected_db and expected_db != config.database_name) or (
+        str(args.environment or "").strip().lower() != config.environment
+    ):
+        print(json.dumps({"mode": "rejected", "error": "Environment or database differs from private configuration."}))
+        return EXIT_VALIDATION_ERROR
+
+    authorization = config.upgrade_authorization
+    operator_authorization = authorization.model_dump(exclude={"upgrade_reason"}) if authorization else {}
+    # Legacy flags can confirm private evidence, never supply or override it.
+    supplied = {
+        "source": args.operator_authorization_source,
+        "authorized_by": args.operator_authorized_by,
+        "authorization_date": args.operator_authorization_date,
+    }
+    if (args.apply and authorization is None) or any(
+        value is not None and value != operator_authorization.get(key) for key, value in supplied.items()
+    ):
+        print(json.dumps({"mode": "rejected", "error": "Matching private upgrade authorization is required."}))
+        return EXIT_VALIDATION_ERROR
+
+    specs = account_specs(config)
     db = connect_to_mongo()
     if db is None:
-        payload = {"mode": "error", "error": "Database unavailable."}
-        print(json.dumps(payload, indent=2))
+        print(json.dumps({"mode": "error", "error": "Database unavailable."}))
         return EXIT_RUNTIME_ERROR
-    if str(args.database_name or "").strip() and str(getattr(db, "name", "") or "").strip() != str(args.database_name).strip():
-        payload = {
-            "mode": "rejected",
-            "error": "Connected database name does not match --database-name.",
-            "connected_database_name": str(getattr(db, "name", "") or ""),
-        }
-        print(json.dumps(payload, indent=2))
+    if str(getattr(db, "name", "") or "").strip() != config.database_name:
+        close_mongo_connection()
+        print(json.dumps({"mode": "rejected", "error": "Connected database differs from private configuration."}))
         return EXIT_VALIDATION_ERROR
 
     script_execution_id = _now().strftime("internal-account-repair-%Y%m%dT%H%M%S%fZ")
-    operator_authorization = {
-        "source": str(args.operator_authorization_source or "").strip(),
-        "authorized_by": str(args.operator_authorized_by or "").strip(),
-        "authorization_date": str(args.operator_authorization_date or "").strip(),
-    }
     audits: list[dict[str, Any]] = []
     write_log: list[dict[str, Any]] = []
     applied_repairs: list[dict[str, Any]] = []
     try:
         for spec in specs.values():
-            audits.append(_audit_account(db, spec))
+            audits.append(_audit_account(db, spec, config.canonical_mint))
         _apply_operator_authorization(audits, operator_authorization)
         cross_conflicts = _cross_account_conflicts(audits)
         apply_blockers = _collect_apply_blockers(audits, cross_conflicts)
 
         if args.apply:
+            if authorization is None:
+                raise RuntimeError("Missing upgrade authorization.")
             if apply_blockers:
                 raise RuntimeError(
                     "Apply blocked. Unresolved conflicts: " + ", ".join(apply_blockers)
@@ -1467,20 +1581,21 @@ def main() -> int:
                 _apply_controlled_repairs(
                     db,
                     specs,
+                    authorization=authorization,
                     script_execution_id=script_execution_id,
                     write_log=write_log,
                 )
             )
             audits = []
             for spec in specs.values():
-                audits.append(_audit_account(db, spec))
+                audits.append(_audit_account(db, spec, config.canonical_mint))
             _apply_operator_authorization(audits, operator_authorization)
 
-        genesis = _audit_genesis_prototype_separation(db)
+        genesis = _audit_genesis_prototype_separation(db, config.prototype)
     finally:
         close_mongo_connection()
 
-    proposed_repairs = _build_proposed_repairs(audits, specs, operator_authorization)
+    proposed_repairs = _build_proposed_repairs(audits, specs, operator_authorization, config.canonical_mint)
     report = {
         "mode": "apply" if args.apply else "audit_only",
         "script_execution_id": script_execution_id,
@@ -1495,7 +1610,7 @@ def main() -> int:
         "security_findings": {"genesis_prototype_separation": genesis},
         "coupon_findings": {item["account_key"]: item.get("billing", {}).get("orders", []) for item in audits},
         "stripe_findings": {item["account_key"]: item.get("billing", {}).get("orders", []) for item in audits},
-        "keith_upgrade_findings": next((item.get("upgrade") for item in audits if item.get("account_key") == "keith_goffigan"), {}),
+        "household_upgrade_findings": next((item.get("upgrade") for item in audits if item.get("account_key") == "upgraded_household"), {}),
         "maintenance_findings": {item["account_key"]: item.get("maintenance") for item in audits},
         "mint_findings": {item["account_key"]: item.get("mint") for item in audits},
         "account_completion_matrix": [
@@ -1515,12 +1630,12 @@ def main() -> int:
         "safe_repairs": [
             item
             for item in proposed_repairs
-            if item.get("account_key") in {"jennifer_wood", "keith_goffigan"}
+            if item.get("account_key") in {"portrait_owner", "upgraded_household"}
         ],
         "business_authorizations_needed": _business_authorizations_needed(audits),
         "apply_scope": [
-            "jennifer_wood:project_members owner membership",
-            "keith_goffigan:finance_events package_upgrade evidence",
+            "portrait_owner:project_members owner membership",
+            "upgraded_household:finance_events package_upgrade evidence",
         ],
         "applied_repairs": applied_repairs,
         "write_log": write_log,
@@ -1542,8 +1657,11 @@ def main() -> int:
             _collect_apply_blockers(audits, _cross_account_conflicts(audits)),
         ),
     }
-    _write_report_if_requested(report, str(args.report_path or ""))
-    print(json.dumps(report, indent=2, default=str))
+    _write_report_if_requested(report, report_file)
+    # Detailed evidence belongs in a private report, never in console logs.
+    print(json.dumps({key: report[key] for key in (
+        "mode", "write_log_count", "blocking_conflicts", "final_verdict", "final_verdict_per_account",
+    )}, indent=2))
     return _determine_exit_code(report)
 
 

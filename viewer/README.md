@@ -1,18 +1,11 @@
-i
-# Tomb of Light – Viewer
+# Tomb of Light viewer
 
-This is the interactive NFT family tree viewer for the Tomb of Light project.
+The viewer displays a family tree with interactive zoom controls.
 
-## Project Roles
-- **Larry Robinson** – Founder, backend owner
-- **Leon Floyd** – Frontend collaborator (HTML/CSS/JS)
-- More team roles coming soon
+## Preview the interface locally
 
-## How to Run It
-1. Clone the repo
-2. Open `index.html` in any browser
-3. Interact with the image using zoom gestures
+1. From the repository root, run `python -m http.server 8000 --bind 127.0.0.1`.
+2. Open [the viewer](http://127.0.0.1:8000/viewer/) in a browser.
+3. Use a demo project to check the zoom controls. Private projects require authorized access.
 
-Frontend-only. No server setup required.
-git config --global user.name "Leon Floyd"
-git config --global user.email "llfloyd79@gmail.com"
+Keep personal contact information and private project links out of examples.
