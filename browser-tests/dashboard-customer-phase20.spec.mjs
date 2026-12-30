@@ -176,6 +176,24 @@ test.describe("Phase 20 premium customer dashboard", () => {
     expect(width.document).toBeLessThanOrEqual(width.viewport + 1);
   });
 
+  for (const [state, badge] of [["processing", "Minting"], ["failed", "Failed"], ["minted", "Minted"]]) {
+    test('Anchor proof follows the confirmed state for ' + state, async ({ page }) => {
+      await seedRakimSession(page);
+      await installRakimDashboardRoutes(page);
+      await page.route("**/mint-status", route => route.fulfill({
+        json: {
+          canonical_status: state,
+          latest: { mint_status: "processing", token_id: "12", tx_hash: "0xabc123" },
+        },
+      }));
+      await page.goto("/dashboard.html#legacy-anchor", { waitUntil: "networkidle" });
+      await expect(page.locator("[data-anchor-status-badge]")).toHaveText(badge);
+      await expect(page.locator("[data-anchor-proof-copy]")).toContainText(
+        state === "minted" ? "Your Legacy Anchor was minted" : "Minting has not been confirmed",
+      );
+    });
+  }
+
   test("keeps the governed Legacy Anchor state available behind the Deliverables layer", async ({ page }) => {
     await seedRakimSession(page);
     await installRakimDashboardRoutes(page);

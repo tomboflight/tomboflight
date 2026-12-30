@@ -105,7 +105,7 @@ async function installRoutes(page, options = {}) {
       return json(APPROVED_INTAKE);
     }
     if (method === "GET" && path === "/projects/project-legacy-plus/mint-status") {
-      return json(mintStatus);
+      return json(mintStatus, options.mintHttpStatus || 200);
     }
     if (method === "POST" && path === "/auth/logout") return json({ ok: true });
 
@@ -168,6 +168,27 @@ test.describe("Step 8.1 customer section hubs", () => {
 
     await expect(page.locator('.portal-section-rail-link[aria-current="page"]')).toHaveText("Deliverables");
   });
+
+  for (const [name, mintStatus, expected, mintHttpStatus] of [
+    ["processing with a transaction hash", { latest: { mint_status: "processing", tx_hash: "0xabc" } }, "Processing"],
+    ["failed with a transaction hash", { latest: { status: "failed", tx_hash: "0xabc" } }, "Failed"],
+    ["hash without a status", { latest: { tx_hash: "0xabc" } }, "Status unavailable"],
+    ["failed current attempt overrides stale success", { current_status: "failed", latest: { mint_status: "minted" } }, "Failed"],
+    ["canonical success overrides an older failure", { canonical_status: "minted", latest: { status: "failed" } }, "Minted"],
+    ["current record success without a transaction hash", { current: { mint_status: "minted" } }, "Minted"],
+    ["wrong project", { project_id: "other-project", canonical_status: "minted" }, "Status unavailable"],
+    ["unconfirmed delivery", { latest: { status: "delivered" } }, "Governed service"],
+    ["denied access", { latest: { mint_status: "minted" } }, "Status unavailable", 403],
+  ]) {
+    test(`Deliverables Anchor handles ${name}`, async ({ page }) => {
+      await openSection(page, "deliverables", { mintStatus, mintHttpStatus });
+      const anchor = page.locator(".portal-section-card").filter({ hasText: "Legacy Anchor" });
+      await expect(anchor.locator(".portal-section-state")).toHaveText(expected);
+      await expect(anchor.locator(".portal-section-action")).toHaveAttribute(
+        "href", expected === "Minted" ? /^digital-collectible\.html\?/ : /^dashboard\.html\?.*#legacy-anchor$/,
+      );
+    });
+  }
 
   test("approved Project hub never asks the customer to finalize or resubmit intake", async ({ page }) => {
     await openSection(page, "project");

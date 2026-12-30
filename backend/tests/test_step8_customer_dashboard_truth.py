@@ -79,10 +79,10 @@ def test_step81_section_hub_is_hardened_and_keeps_domain_truth_separate():
 
     assert 'app.js?v=20260914-upload-auth' in html
     assert 'auth.js?v=20260914-upload-auth' in html
-    assert 'portal-section.js?v=20261228-certificate-preview' in html
+    assert 'portal-section.js?v=20261230-anchor-status' in html
     assert 'portal-section-bootstrap.js?v=20260908-step8-1' in html
     assert 'portal-section.css?v=20260908-step8-1' in html
-    assert html.index('portal-section.js?v=20261228-certificate-preview') < html.index(
+    assert html.index('portal-section.js?v=20261230-anchor-status') < html.index(
         'portal-section-bootstrap.js?v=20260908-step8-1'
     )
     assert "object-src 'none'" in html

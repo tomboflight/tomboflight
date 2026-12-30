@@ -450,6 +450,9 @@ test("scheduling a file clears the reveal date when upload resets to immediate r
   const timing = page.locator("select[name=release_state]");
   const date = page.locator("input[name=reveal_at]");
   await timing.selectOption("scheduled");
+  await expect(page.locator("[data-vault-reveal-zone]")).toHaveText(
+    await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone),
+  );
   await date.fill("2099-06-01T12:00");
   await page.locator("[data-vault-upload-submit]").click();
   await expect(page.locator("[data-vault-upload-status]")).toContainText("Vault file stored");
@@ -457,6 +460,74 @@ test("scheduling a file clears the reveal date when upload resets to immediate r
   await expect(date).toBeHidden();
   await expect(date).toHaveValue("");
   await expect(date).toHaveJSProperty("required", false);
+});
+
+test("Vault refreshes only the scheduled labels and trusts server release decisions", async ({ page }) => {
+  await page.clock.install({ time: new Date("2035-01-30T16:44:00Z") });
+  await openTestHousehold(page);
+  const requests = [];
+  const due = "2035-01-30T11:45:00-05:00";
+  await page.route("**/uploads/vault/family/family-vault-1?*", (route) => {
+    requests.push(route.request().method());
+    const scheduled = { release_state: "scheduled", reveal_at: due };
+    return route.fulfill({ json: { items: [
+      { ...scheduled, id: "timed", effective_release_state: requests.length === 1 ? "scheduled" : "released",
+        privacy_scope: "household_private", permissions: { can_change_privacy: true } },
+      { ...scheduled, id: "held", effective_release_state: "scheduled" },
+      { ...scheduled, id: "invalid", reveal_at: "2035-02-30T11:45:00Z" },
+      { id: "unknown" },
+    ] } });
+  });
+  await page.locator("[data-vault-load-uploads]").click();
+  const scheduledLabel = await page.evaluate((iso) => "Scheduled for " + new Date(iso).toLocaleString(
+    undefined, { dateStyle: "medium", timeStyle: "long" },
+  ), due);
+  const timed = page.locator('[data-vault-release-id="timed"]');
+  await expect(timed).toHaveText(scheduledLabel);
+  await expect(page.locator('[data-vault-release-id="invalid"]')).toHaveText("Scheduled (time unavailable)");
+  await expect(page.locator('[data-vault-release-id="unknown"]')).toHaveText("Timing unavailable");
+  const privacy = page.locator('[data-vault-privacy-upload-id="timed"]');
+  await privacy.selectOption("private_to_owner");
+  await page.clock.fastForward(65_000);
+  await expect(timed).toHaveText("Released");
+  await expect(page.locator('[data-vault-release-id="held"]')).toHaveText(scheduledLabel);
+  await expect(privacy).toHaveValue("private_to_owner");
+  await expect(page.locator("[data-download-upload-id], [data-preview-upload-id]")).toHaveCount(0);
+  await page.clock.fastForward(60_000);
+  expect(requests).toEqual(["GET", "GET"]);
+});
+
+test("the creator can change privacy after a co-owner replacement only with current permission", async ({ page }) => {
+  await openTestHousehold(page);
+  let privacy = "private_to_owner_and_co_owner";
+  const saved = [];
+  await page.route("**/uploads/vault/family/family-vault-1?*", (route) => route.fulfill({
+    json: { items: [{
+      id: "replacement", uploaded_by: "Co-owner", version: 2, is_current_version: true,
+      privacy_scope: privacy, permissions: { can_change_privacy: true, can_replace: false },
+    }, {
+      id: "other", uploaded_by: CUSTOMER.full_name, permissions: { can_change_privacy: false },
+    }, {
+      id: "previous", is_current_version: false, permissions: { can_change_privacy: true },
+    }] },
+  }));
+  await page.route("**/uploads/replacement/privacy", (route) => {
+    saved.push(route.request().method());
+    privacy = route.request().postDataJSON().privacy_scope;
+    return route.fulfill({ json: { privacy_scope: privacy } });
+  });
+  await page.locator("[data-vault-load-uploads]").click();
+  const select = page.locator('[data-vault-privacy-upload-id="replacement"]');
+  await expect(select).toHaveValue(privacy);
+  await expect(page.locator("[data-save-vault-privacy-id]")).toHaveCount(1);
+  await select.selectOption("private_to_owner");
+  const refreshed = page.waitForResponse("**/uploads/vault/family/family-vault-1?*");
+  await page.locator('[data-save-vault-privacy-id="replacement"]').click();
+  await refreshed;
+  await expect(page.locator('[data-replacement-file-for="replacement"]')).toHaveAttribute(
+    "data-replacement-privacy", "private_to_owner",
+  );
+  expect(saved).toEqual(["PATCH"]);
 });
 
 // Build files in the test browser so large boundary fixtures never leave the page.
