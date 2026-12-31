@@ -129,6 +129,30 @@ def _upload_svg_poster(
     }
 
 
+def render_v1_cover(*, style: str, version_number: int, public_token_id: str) -> str:
+    """Render the exact tol-nft-1.0 artwork without storage, network or writes.
+
+    Keep this template stable for issued versions. New designs need a new schema.
+    """
+    if style == "abstract_cover":
+        return _build_svg_cover(
+            title="Legacy Anchor",
+            subtitle=f"Version {version_number}",
+            accent_start="#E7A45A",
+            accent_end="#7AC8FF",
+            token_label=public_token_id,
+        )
+    if style == "symbolic_cover":
+        return _build_svg_cover(
+            title="Protected Lineage",
+            subtitle=f"Approved build version {version_number}",
+            accent_start="#C8C0FF",
+            accent_end="#7EE7C4",
+            token_label=public_token_id,
+        )
+    raise ValueError("Unsupported generated cover style.")
+
+
 def generate_abstract_cover(
     project_id: str,
     version_number: int,
@@ -138,12 +162,8 @@ def generate_abstract_cover(
 ) -> dict[str, Any]:
     del project_id
     filename = f"{public_token_id}-abstract-cover.svg"
-    svg_text = _build_svg_cover(
-        title="Legacy Anchor",
-        subtitle=f"Version {version_number}",
-        accent_start="#E7A45A",
-        accent_end="#7AC8FF",
-        token_label=public_token_id,
+    svg_text = render_v1_cover(
+        style="abstract_cover", version_number=version_number, public_token_id=public_token_id,
     )
     return _upload_svg_poster(svg_text=svg_text, filename=filename, publish=publish)
 
@@ -157,12 +177,8 @@ def generate_symbolic_cover(
 ) -> dict[str, Any]:
     del project_id
     filename = f"{public_token_id}-symbolic-cover.svg"
-    svg_text = _build_svg_cover(
-        title="Protected Lineage",
-        subtitle=f"Approved build version {version_number}",
-        accent_start="#C8C0FF",
-        accent_end="#7EE7C4",
-        token_label=public_token_id,
+    svg_text = render_v1_cover(
+        style="symbolic_cover", version_number=version_number, public_token_id=public_token_id,
     )
     return _upload_svg_poster(svg_text=svg_text, filename=filename, publish=publish)
 

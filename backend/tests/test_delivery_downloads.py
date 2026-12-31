@@ -1,5 +1,6 @@
 """Exercise the delivery routes without a real workspace, wallet, or object store."""
 
+import hashlib
 import unittest
 from io import BytesIO
 from types import SimpleNamespace
@@ -114,3 +115,89 @@ class DeliveryDownloadTests(unittest.TestCase):
             self.s3.get_object.return_value = {"ContentType": mime, "Body": stream}
             self.assertEqual(self.poster().status_code, 503)
             self.assertTrue(stream.closed)
+
+    def configure_generated(self, style="abstract_cover", version=2):
+        filename = f"{self.token}-{style.replace('_', '-')}.svg"
+        url = f"{delivery.settings.poster_base_url_clean}/{filename}"
+        delivery.settings.upload_max_image_bytes = 4096
+        self.record.update(poster_image_uri_public=url, version_number=version)
+        self.manifest.update(
+            poster_image_uri_public=url, schema_version="tol-nft-1.0", version_number=version,
+            payload={"image": url, "tol": {
+                "schema_version": "tol-nft-1.0", "version_number": version, "poster_style": style,
+            }},
+        )
+        return filename
+
+    def test_generated_download_matches_published_bytes_without_storage_access(self):
+        from app.services import poster_asset_service as posters
+
+        self.s3.get_object.side_effect = OSError("read unavailable")
+        expected = {
+            "abstract_cover": "086f29a960a4ea0c79b07769a73dba2e849282aa83099ae237206000a20c8edc",
+            "symbolic_cover": "fe9d55c5d545870b54ea1ce60ab5dd2b36b2d54df6e48558d2be6c4a2f9d759f",
+        }
+        for style, generate in (("abstract_cover", posters.generate_abstract_cover),
+                                ("symbolic_cover", posters.generate_symbolic_cover)):
+            with self.subTest(style=style):
+                filename = self.configure_generated(style)
+                with patch.object(posters, "upload_bytes", return_value={
+                    "key": f"v1/{filename}", "storage_provider": "test",
+                }) as write:
+                    generate(self.project, 2, self.token)
+                    published = write.call_args.kwargs["body"]
+                    write.reset_mock()
+                    r = self.poster()
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(r.content, published)
+                    self.assertEqual(hashlib.sha256(r.content).hexdigest(), expected[style])
+                    self.assertIn(self.token.encode(), r.content)
+                    self.assertEqual(r.headers["content-type"], "image/svg+xml")
+                    self.assertIn(filename, r.headers["content-disposition"])
+                    self.assertIn("sandbox", r.headers["content-security-policy"])
+                    self.assertIn("no-store", r.headers["cache-control"])
+                    write.assert_not_called()
+        self.s3.get_object.assert_not_called()
+
+    def test_generated_cover_rejects_inconsistent_authority_and_inputs(self):
+        self.configure_generated()
+        payload = self.manifest["payload"]
+        for target, key, value in (
+            (self.manifest, "version_number", 1), (self.record, "version_number", 1),
+            (self.manifest, "approval_status", "draft"), (self.status, "current_status", "failed"),
+            (self.manifest, "mint_record_id", "older"), (self.manifest, "project_id", "other"),
+            (payload, "image", "https://example.invalid/other.svg"), (payload, "tol", None),
+            (payload["tol"], "schema_version", "future"), (payload["tol"], "version_number", 3),
+            (payload["tol"], "version_number", True), (payload["tol"], "poster_style", "approved_poster"),
+            (payload["tol"], "poster_style", "symbolic_cover"), (payload["tol"], "poster_style", []),
+        ):
+            with self.subTest(key=key, value=value), patch.dict(target, {key: value}):
+                self.assertEqual(self.poster().status_code, 404)
+        self.access.side_effect = HTTPException(status_code=403)
+        self.assertEqual(self.poster().status_code, 403)
+        self.s3.get_object.assert_not_called()
+
+    def test_generated_cover_binds_token_version_filename_and_size(self):
+        self.configure_generated()
+        with patch.object(delivery.settings, "upload_max_image_bytes", 50):
+            self.assertEqual(self.poster().status_code, 503)
+        for suffix in ("V01", "V002", "V02/extra", 'V02"'):
+            token = self.token[:-3] + suffix
+            url = delivery.settings.poster_base_url_clean + "/" + token + "-abstract-cover.svg"
+            for obj in (self.record, self.manifest):
+                obj.update(public_token_id=token, poster_image_uri_public=url)
+            self.manifest["payload"]["image"] = url
+            self.assertEqual(self.poster().status_code, 404)
+        self.s3.get_object.assert_not_called()
+
+    def test_approved_photo_cannot_be_replaced_by_generated_art(self):
+        self.configure_generated()
+        url = delivery.settings.poster_base_url_clean + "/" + self.token + "-approved-poster.png"
+        self.record["poster_image_uri_public"] = self.manifest["poster_image_uri_public"] = url
+        self.manifest["payload"]["image"] = url
+        self.manifest["payload"]["tol"]["poster_style"] = "approved_poster"
+        self.s3.get_object.side_effect = OSError("private provider detail")
+        response = self.poster()
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("private provider detail", response.text)
+        self.s3.get_object.assert_called_once()
