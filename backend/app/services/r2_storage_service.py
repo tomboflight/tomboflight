@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -279,6 +280,38 @@ def delete_private_object(*, key: str) -> None:
         raise RuntimeError("Private object storage is not fully configured.")
     client = _lazy_s3_client()
     client.delete_object(Bucket=_private_bucket(), Key=storage_key)
+
+
+def read_minted_poster(*, token: str, filename: str) -> tuple[bytes, str]:
+    """Read only the published cover corresponding to a canonical token."""
+    if not re.fullmatch(r"TOL-[0-9]{4}-[A-Z0-9]{6}-V[0-9]{2,}", token):
+        raise ValueError("Invalid poster token.")
+    types = {
+        f"{token}-abstract-cover.svg": "image/svg+xml",
+        f"{token}-symbolic-cover.svg": "image/svg+xml",
+        f"{token}-approved-poster.png": "image/png",
+        f"{token}-approved-poster.jpg": "image/jpeg",
+        f"{token}-approved-poster.jpeg": "image/jpeg",
+        f"{token}-approved-poster.webp": "image/webp",
+    }
+    bucket = _normalize(settings.r2_poster_bucket)
+    limit = settings.upload_max_image_bytes
+    if filename not in types or not bucket or bucket == _private_bucket() or limit <= 0:
+        raise ValueError("Published poster unavailable.")
+    result = _lazy_s3_client().get_object(Bucket=bucket, Key=f"v1/{filename}")
+    stream = result["Body"]
+    try:
+        content_type = _normalize(result.get("ContentType")).split(";", 1)[0].strip().lower()
+        if content_type != types[filename]:
+            raise ValueError("Unexpected poster format.")
+        if int(result.get("ContentLength") or 0) > limit:
+            raise ValueError("Invalid poster size.")
+        payload = stream.read(limit + 1)
+    finally:
+        stream.close()
+    if not payload or len(payload) > limit:
+        raise ValueError("Invalid poster size.")
+    return payload, types[filename]
 
 
 def download_private_bytes(*, key: str, max_bytes: int) -> bytes:

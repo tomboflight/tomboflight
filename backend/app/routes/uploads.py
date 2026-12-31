@@ -453,6 +453,22 @@ def _is_upload_owner(
     )
 
 
+def _is_upload_privacy_owner(
+    upload_record: dict[str, Any],
+    current_user: dict[str, Any],
+) -> bool:
+    # The current version's uploader is provenance, not ownership of the
+    # original item. Never use this projection without canonical authorization.
+    if (
+        _normalize_value(upload_record.get("category")).lower() == "private_media"
+        and upload_record.get("vault_item_id")
+        and upload_record.get("vault_owner_user_id")
+        and _upload_classification(upload_record) == "private_to_owner"
+    ):
+        return _normalize_value(upload_record["vault_owner_user_id"]) == _current_user_id(current_user)
+    return _is_upload_owner(upload_record, current_user)
+
+
 def _is_project_owner(context: dict[str, Any], current_user: dict[str, Any]) -> bool:
     current_user_id = _current_user_id(current_user)
     owner_user_id = _normalize_value((context.get("project") or {}).get("owner_user_id"))
@@ -630,6 +646,10 @@ def _can_access_linked_vault_upload(
             require_current=require_current,
             backfill_legacy_linkage=True,
         )
+        # A denormalized list hint must never grant access on its own.
+        owner_hint = _normalize_value(upload_record.get("vault_owner_user_id"))
+        if owner_hint and owner_hint != _normalize_value(item.get("owner_user_id")):
+            return False
         resolved_item_id = _normalize_value(item.get("_id") or item.get("id"))
         if resolved_item_id:
             upload_record["vault_item_id"] = resolved_item_id
@@ -657,33 +677,62 @@ def _can_access_linked_vault_upload(
         return True
 
 
-def _can_change_linked_vault_privacy(
+def _current_vault_upload_item(
     *,
     upload_record: dict[str, Any],
     context: dict[str, Any],
     current_user: dict[str, Any],
-) -> bool:
-    if _normalize_value(upload_record.get("category")).lower() != "private_media":
-        return True
-    if not _is_upload_owner(upload_record, current_user):
-        return False
+) -> dict[str, Any] | None:
+    """Resolve current, authorized metadata without granting recovery access."""
+    if (
+        _normalize_value(upload_record.get("category")).lower() != "private_media"
+        or not upload_record.get("vault_item_id")
+    ):
+        return None
     upload_id = _normalize_value(upload_record.get("_id") or upload_record.get("id"))
+    project_id = _normalize_value(upload_record.get("project_id"))
+    if not upload_id or not project_id or not upload_record.get("is_current_version", True):
+        return None
     try:
         from app.services.vault_service import authorize_vault_upload_access
 
-        item = authorize_vault_upload_access(
+        return authorize_vault_upload_access(
             upload_id,
             _current_user_id(current_user),
-            authorized_project_id=_normalize_value(upload_record.get("project_id")),
+            authorized_project_id=project_id,
             requesting_workspace_role=_normalize_value(context.get("member_role")).lower(),
             relationship_scope=_normalize_value(context.get("relationship_scope")).lower(),
             link_status=_context_link_status(context),
             require_current=True,
             backfill_legacy_linkage=True,
         )
-        return _normalize_value(item.get("owner_user_id")) == _current_user_id(current_user)
-    except Exception:
-        return False
+    except (ValueError, PermissionError):
+        return None
+
+
+def _effective_vault_privacy(record: dict[str, Any], item: dict[str, Any]) -> str:
+    # Both policies apply. An item-only edit can narrow the file audience,
+    # but must never silently expand a more restrictive upload policy.
+    scope = _upload_classification(record)
+    if item.get("privacy") == "private_owner":
+        return "private_to_owner"
+    if item.get("privacy") == "owner_and_co_owner" and scope == "household_private":
+        return "private_to_owner_and_co_owner"
+    return scope
+
+
+def _can_change_linked_vault_privacy(
+    record: dict[str, Any], item: dict[str, Any] | None, current_user: dict[str, Any]
+) -> bool:
+    if _normalize_value(record.get("category")).lower() != "private_media":
+        return True
+    return bool(
+        item
+        and _normalize_value(item.get("owner_user_id")) == _current_user_id(current_user)
+        and not record.get("replacement_claim_token")
+        and not record.get("pending_replacement_upload_id")
+        and not record.get("superseded_by_upload_id")
+    )
 
 
 def _sync_linked_vault_item_privacy(
@@ -692,6 +741,7 @@ def _sync_linked_vault_item_privacy(
     current_user: dict[str, Any],
     next_vault_scope: str,
     next_privacy_classification: str,
+    current_item: dict[str, Any] | None,
 ) -> dict[str, str] | None:
     if _normalize_value(upload_record.get("category")).lower() != "private_media":
         return None
@@ -702,7 +752,7 @@ def _sync_linked_vault_item_privacy(
             detail="Vault linkage is inconsistent and must be reconciled before changing privacy.",
         )
     vault_item_id = resolved_vault_item_id
-    if not vault_item_id:
+    if not current_item or not vault_item_id or vault_item_id != current_item.get("id"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Vault linkage must be reconciled before changing file privacy or scope.",
@@ -715,8 +765,8 @@ def _sync_linked_vault_item_privacy(
             update_vault_item,
         )
 
-        old_scope = _vault_scope_for_upload(upload_record)
-        old_privacy = _vault_privacy_for_upload(upload_record)
+        old_scope = current_item.get("vault_scope") or _vault_scope_for_upload(upload_record)
+        old_privacy = current_item.get("privacy") or _vault_privacy_for_upload(upload_record)
         next_projection = {
             **upload_record,
             "vault_scope": next_vault_scope,
@@ -726,16 +776,21 @@ def _sync_linked_vault_item_privacy(
         }
         new_scope = _vault_scope_for_upload(next_projection)
         new_privacy = _vault_privacy_for_upload(next_projection)
-        update_vault_item(
+        updated_item = update_vault_item(
             vault_item_id,
             VaultItemUpdate(vault_scope=new_scope, privacy=new_privacy),
             _current_user_id(current_user),
             authorized_project_id=_normalize_value(upload_record.get("project_id")),
+            expected_current_upload_id=_normalize_value(upload_record.get("_id")),
+            expected_updated_at=_normalize_value(current_item.get("updated_at")),
         )
+        if not updated_item:
+            raise ValueError("Vault item is no longer available.")
         return {
             "vault_item_id": vault_item_id,
             "old_scope": old_scope,
             "old_privacy": old_privacy,
+            "updated_at": _normalize_value(updated_item.get("updated_at")),
         }
     except PermissionError as exc:
         raise HTTPException(
@@ -770,6 +825,8 @@ def _rollback_linked_vault_item_privacy(
         ),
         _current_user_id(current_user),
         authorized_project_id=_normalize_value(upload_record.get("project_id")),
+        expected_current_upload_id=_normalize_value(upload_record.get("_id")),
+        expected_updated_at=rollback["updated_at"],
     )
 
 
@@ -781,7 +838,7 @@ def _can_access_upload_record(
 ) -> bool:
     if not account_access_is_enabled(upload_record):
         return False
-    owns_record = _is_upload_owner(upload_record, current_user)
+    owns_record = _is_upload_privacy_owner(upload_record, current_user)
     if bool(upload_record.get("internal_only")) and not owns_record:
         return False
     if not bool(upload_record.get("customer_visible", True)) and not owns_record:
@@ -837,7 +894,7 @@ def _can_manage_upload_record(
     return can_manage_privacy_scope(
         privacy_scope=_upload_classification(upload_record),
         member_role=context.get("member_role") or "viewer",
-        is_owner=_is_upload_owner(upload_record, current_user),
+        is_owner=_is_upload_privacy_owner(upload_record, current_user),
         is_project_owner=_is_project_owner(context, current_user),
     )
 
@@ -1367,6 +1424,20 @@ def _public_upload_record(
         and not _upload_scan_blocks_download(record)
         and _upload_has_durable_private_storage(record)
     )
+    item = None
+    if can_access and context is not None and current_user is not None:
+        item = _current_vault_upload_item(
+            upload_record=record, context=context, current_user=current_user,
+        )
+    if item:
+        privacy = _effective_vault_privacy(record, item)
+        serialized.update(
+            privacy_scope=privacy,
+            visibility_scope=privacy,
+            privacy_classification=privacy,
+            effective_release_state=item.get("effective_release_state"),
+            reveal_at=item.get("reveal_at"),
+        )
     serialized["permissions"] = {
         "can_preview": download_ready,
         "can_download": download_ready,
@@ -1381,11 +1452,7 @@ def _public_upload_record(
             can_manage
             and context is not None
             and current_user is not None
-            and _can_change_linked_vault_privacy(
-                upload_record=record,
-                context=context,
-                current_user=current_user,
-            )
+            and _can_change_linked_vault_privacy(record, item, current_user)
         ),
         "can_manage": can_manage,
     }
@@ -2536,14 +2603,12 @@ def _can_access_classification(
     current_user: dict[str, Any],
 ) -> bool:
     normalized = _normalize_privacy_classification(classification, fallback="private_to_owner")
-    user_id = _current_user_id(current_user)
-    uploaded_by_user_id = _normalize_value(upload_record.get("uploaded_by_user_id"))
     return can_access_privacy_scope(
         privacy_scope=normalized,
         member_role=context.get("member_role") or "viewer",
         relationship_scope=context.get("relationship_scope") or "household_member",
         link_status=_context_link_status(context),
-        is_owner=bool(user_id and uploaded_by_user_id and user_id == uploaded_by_user_id),
+        is_owner=_is_upload_privacy_owner(upload_record, current_user),
         is_project_owner=_is_project_owner(context, current_user),
     )
 
@@ -3505,6 +3570,7 @@ def _apply_customer_visibility_filter(
         },
         {"privacy_classification": "public"},
         {"privacy_classification": "public_memorial"},
+        {"category": "private_media", "vault_owner_user_id": current_user_id},
     ]
 
 
@@ -4263,13 +4329,11 @@ def list_family_vault_items(
     if normalized_scope:
         query["vault_scope"] = normalized_scope
     normalized_visibility = _normalize_visibility_scope(visibility_scope, default="")
-    if normalized_visibility:
-        query["visibility_scope"] = normalized_visibility
-
     current_user_id = _current_user_id(current_user)
     if not context.get("is_admin"):
         query["$or"] = [
             {"uploaded_by_user_id": current_user_id},
+            {"vault_owner_user_id": current_user_id},
             {
                 "customer_visible": True,
                 "internal_only": {"$ne": True},
@@ -4297,15 +4361,15 @@ def list_family_vault_items(
             ):
                 continue
         records.append(record)
+    items = _serialize_uploads(records, context=context, current_user=current_user)
+    # The item owner may have restricted privacy via the separate item API.
+    if normalized_visibility:
+        items = [row for row in items if row.get("visibility_scope") == normalized_visibility]
     return {
         "family_id": base_family_id,
         "linked_family_ids": family_ids,
-        "count": len(records),
-        "items": _serialize_uploads(
-            records,
-            context=context,
-            current_user=current_user,
-        ),
+        "count": len(items),
+        "items": items,
     }
 
 
@@ -4518,16 +4582,14 @@ async def replace_upload(
         )
 
     requested_privacy = privacy_scope if isinstance(privacy_scope, str) else ""
-    normalized_privacy_scope = _normalize_visibility_scope(
-        requested_privacy,
-        _normalize_value(
-            prior_upload.get("privacy_classification")
-            or prior_upload.get("privacy_scope")
-            or prior_upload.get("visibility_scope")
-        )
-        or "private_to_owner",
+    current_item = _current_vault_upload_item(
+        upload_record=prior_upload, context=context, current_user=current_user,
     )
-    existing_privacy_scope = _upload_classification(prior_upload)
+    existing_privacy_scope = (
+        _effective_vault_privacy(prior_upload, current_item)
+        if current_item else _upload_classification(prior_upload)
+    )
+    normalized_privacy_scope = _normalize_visibility_scope(requested_privacy, existing_privacy_scope)
     if requested_privacy and normalized_privacy_scope != existing_privacy_scope:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -4749,12 +4811,6 @@ def update_upload_privacy(
         action="change privacy for",
     )
 
-    current_scope = _normalize_visibility_scope(upload_record.get("visibility_scope"), "private")
-    visibility_scope = (
-        _normalize_visibility_scope(payload.visibility_scope, current_scope)
-        if payload.visibility_scope is not None
-        else current_scope
-    )
     category = _normalize_value(upload_record.get("category")).lower()
     if category == "private_media":
         require_workspace_maintenance_write_access(context, feature_name="Vault")
@@ -4763,11 +4819,19 @@ def update_upload_privacy(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Verification evidence privacy is fixed to its owner-only review policy.",
         )
-    if category == "private_media" and not _is_upload_owner(upload_record, current_user):
+    current_item = _current_vault_upload_item(
+        upload_record=upload_record, context=context, current_user=current_user,
+    )
+    if not _can_change_linked_vault_privacy(upload_record, current_item, current_user):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the Vault item owner can change its privacy or scope.",
         )
+    current_scope = (
+        _effective_vault_privacy(upload_record, current_item)
+        if current_item else _normalize_visibility_scope(upload_record.get("visibility_scope"), "private")
+    )
+    visibility_scope = _normalize_visibility_scope(payload.visibility_scope, current_scope)
     if not context.get("is_admin"):
         if category == "member_photo" and visibility_scope not in {
             "private_to_owner",
@@ -4899,12 +4963,29 @@ def update_upload_privacy(
         current_user=current_user,
         next_vault_scope=next_vault_scope,
         next_privacy_classification=next_classification,
+        current_item=current_item,
     )
+    selector: dict[str, Any] = {"_id": ObjectId(upload_id)}
+    owner_hint = {}
+    if current_item:
+        selector.update({
+            "vault_item_id": current_item["id"],
+            "is_current_version": {"$ne": False},
+            "account_access_enabled": {"$ne": False},
+            "owner_account_deleted": {"$ne": True},
+            "replacement_claim_token": {"$in": [None, ""]},
+            "pending_replacement_upload_id": {"$in": [None, ""]},
+            "deletion_status": {"$nin": ["pending", "failed", "deleted"]},
+            "scan_status": "clean",
+            "quarantined": {"$ne": True},
+        })
+        owner_hint["vault_owner_user_id"] = _current_user_id(current_user)
     try:
         result = db["uploaded_files"].update_one(
-            {"_id": ObjectId(upload_id)},
+            selector,
             {
                 "$set": {
+                    **owner_hint,
                     "vault_scope": next_vault_scope,
                     "visibility_scope": visibility_scope,
                     "customer_visible": customer_visible,

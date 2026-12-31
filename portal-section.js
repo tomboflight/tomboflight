@@ -343,17 +343,35 @@
             certificateReady,
           ));
 
-          const mintUnavailable = Boolean(mintStatus && mintStatus.unavailable);
-          const latestMint = mintStatus && mintStatus.latest ? mintStatus.latest : null;
-          const mintState = normalize(latestMint && (latestMint.mint_status || latestMint.status));
-          const minted = !mintUnavailable && (["minted", "completed", "delivered"].includes(mintState) || Boolean(latestMint && latestMint.tx_hash));
-          if (mintUnavailable) {
+          const mintUnavailable = !mintStatus || mintStatus.unavailable
+            || (mintStatus.project_id && mintStatus.project_id !== projectId);
+          // Processing and failed attempts can both retain a transaction hash.
+          const canonicalState = normalize(mintStatus?.canonical_status) || normalize(mintStatus?.current_status);
+          const currentMint = mintStatus?.current || mintStatus?.current_record;
+          const latestMint = mintStatus?.latest;
+          const recordState = normalize(currentMint?.mint_status || currentMint?.status)
+            || normalize(latestMint && (latestMint.mint_status || latestMint.status));
+          const state = canonicalState || recordState;
+          const minted = state === "minted";
+          const processing = ["processing", "minting", "queued"].includes(state);
+          const failed = state === "failed";
+          if (mintUnavailable || (!state && (currentMint || latestMint))) {
             items.push(card(
               "Legacy Anchor",
-              "Legacy Anchor status could not be confirmed right now. Open the governed Anchor view or try again before assuming a mint state.",
+              "We could not confirm your Legacy Anchor status. Check the Anchor details or try again later.",
               "Status unavailable",
               withContext("dashboard.html#legacy-anchor", context),
               "Open Anchor Status",
+            ));
+          } else if (processing || failed) {
+            items.push(card(
+              "Legacy Anchor",
+              failed
+                ? "The latest mint attempt failed. Check the Anchor details before taking further action."
+                : "Your Legacy Anchor is awaiting confirmation. You can check its progress in the Anchor details.",
+              failed ? "Failed" : state === "queued" ? "Queued" : "Processing",
+              withContext("dashboard.html#legacy-anchor", context),
+              "View Anchor Status",
             ));
           } else {
             items.push(card(

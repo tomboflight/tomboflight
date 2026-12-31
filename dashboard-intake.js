@@ -1155,9 +1155,15 @@
     }
   }
 
+  function anchorStatus(mintStatus) {
+    const record = mintStatus?.current || mintStatus?.current_record || mintStatus?.latest;
+    return normalizeValue(mintStatus?.canonical_status) || normalizeValue(mintStatus?.current_status)
+      || normalizeValue(record?.mint_status || record?.status);
+  }
+
   function resolveAnchorPresentation(hasProject, eligibility, mintStatus) {
     const latest = mintStatus && mintStatus.latest ? mintStatus.latest : null;
-    const latestStatus = normalizeValue(latest && latest.mint_status);
+    const latestStatus = anchorStatus(mintStatus);
     const reasons = Array.isArray(eligibility && eligibility.reasons)
       ? eligibility.reasons
       : [];
@@ -1183,10 +1189,10 @@
       };
     }
 
-    if (latestStatus === "minting") {
+    if (latestStatus === "minting" || latestStatus === "processing") {
       return {
         badge: "Minting",
-        copy: "Your Legacy Anchor transaction has been submitted and is waiting for receipt sync.",
+        copy: "Your Legacy Anchor is being processed. Confirmation is still pending.",
         note: "The panel will finalize the token ID and proof links as soon as the Base receipt confirms.",
       };
     }
@@ -1207,7 +1213,7 @@
       };
     }
 
-    if (latestStatus === "pending_approval" || missingApprovals.length > 0) {
+    if (latestStatus === "pending_approval" || (latestStatus !== "failed" && missingApprovals.length > 0)) {
       return {
         badge: "Waiting for Approval",
         copy: "Your Legacy Anchor is waiting for the required approval flow before it can be queued.",
@@ -1534,9 +1540,9 @@
       text(document.querySelector("[data-anchor-proof-note]"), presentation.note);
       text(
         document.querySelector("[data-anchor-proof-copy]"),
-        legacyAnchorState.tokenId && legacyAnchorState.txHash
-          ? "This NFT was minted to your wallet on Base Mainnet. Use the contract address, token ID, transaction hash, and public metadata record below to prove it."
-          : "Once minted, Tomb of Light will let you prove the Legacy Anchor through on-chain, wallet, explorer, and metadata proof at the same time.",
+        anchorStatus(mintStatus) === "minted"
+          ? "Your Legacy Anchor was minted. Use the explorer link to verify the transaction and its original recipient."
+          : "Minting has not been confirmed. A transaction ID alone does not confirm a successful mint.",
       );
 
       text(

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
-from typing import Any
+import re
 from datetime import timezone
+from typing import Any
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from app.config import settings
 from app.database import get_database
 from app.dependencies.auth import get_current_user
 from app.services.mint_record_service import build_mint_status
 from app.services.order_service import get_orders_for_user
 from app.services.project_entitlement_service import get_project_entitlement
+from app.services.public_manifest_service import get_public_manifest_for_mint_record
+from app.services.r2_storage_service import read_minted_poster
 from app.services.workspace_access_service import resolve_workspace_context
 
 router = APIRouter(tags=["Asset Delivery"])
@@ -263,10 +267,12 @@ def get_digital_collectible_delivery(
 def download_delivery_poster(
     project_id: str,
     current_user: dict[str, Any] = Depends(get_current_user),
-) -> RedirectResponse:
+    attachment: bool = False,
+) -> Response:
     """
-    Redirects the authenticated user to the public-safe poster image for their
-    digital collectible.  Returns 404 when the poster is not yet available.
+    Keep the public-safe preview redirect for existing clients. The download
+    button requests an attachment so it never has to follow a cross-origin
+    redirect with credentials.
     """
     project = _project_for_request(current_user, project_id)
     project_doc_id = _normalize(project.get("_id") or project.get("id"))
@@ -285,7 +291,45 @@ def download_delivery_poster(
             detail="Poster image is not yet available for this project.",
         )
 
-    return RedirectResponse(url=poster_url, status_code=302)
+    if not attachment:
+        return RedirectResponse(url=poster_url, status_code=302)
+
+    # Resolve the approved manifest from the current record, never a client URL.
+    token = _normalize(latest.get("public_token_id"))
+    filename = poster_url.rsplit("/", 1)[-1]
+    record_id = _normalize(latest.get("id"))
+    if (
+        mint_data.get("current_status") != "minted"
+        or _normalize(latest.get("project_id")) != project_doc_id
+        or not record_id
+        or not token
+        or poster_url != f"{settings.poster_base_url_clean}/{filename}"
+    ):
+        raise HTTPException(status_code=404, detail="Poster not available.")
+    manifest = get_public_manifest_for_mint_record(record_id)
+    if (
+        not manifest
+        or manifest.get("approval_status") != "approved"
+        or manifest.get("project_id") != project_doc_id
+        or manifest.get("mint_record_id") != record_id
+        or manifest.get("public_token_id") != token
+        or manifest.get("poster_image_uri_public") != poster_url
+    ):
+        raise HTTPException(status_code=404, detail="Poster not available.")
+    try:
+        payload, content_type = read_minted_poster(token=token, filename=filename)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Poster temporarily unavailable.") from exc
+    return Response(
+        content=payload,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        },
+    )
 
 
 @router.get("/projects/{project_id}/delivery/metadata")
@@ -316,12 +360,10 @@ def download_delivery_metadata(
         )
 
     # Build a safe filename from the public token ID or fall back to project id.
-    safe_name = (public_token_id or project_doc_id).replace("/", "_").replace(" ", "_")
+    safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", public_token_id or project_doc_id)
     filename = f"{safe_name}-metadata.json"
 
-    # Redirect clients to the canonical metadata URI with download headers.
-    # We return the URI and metadata_uri rather than proxying the external file
-    # to keep the backend stateless and avoid introducing an outbound HTTP call.
+    # This attachment identifies the canonical public record without proxying it.
     content = {
         "metadata_uri": metadata_uri,
         "public_token_id": public_token_id,
@@ -332,5 +374,7 @@ def download_delivery_metadata(
         content=content,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
         },
     )

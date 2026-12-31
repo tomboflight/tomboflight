@@ -440,13 +440,15 @@ def _serialize_item(doc: dict[str, Any]) -> dict[str, Any]:
     reveal_at = _parse_iso_datetime(doc.get("reveal_at"))
     rules = _active_release_rules(_str_id(doc.get("_id")))
     state = _release_state_for_doc(doc, rules=rules)
-    conditions_satisfied = all(_rule_condition_satisfied(rule, now=_now_dt()) for rule in rules)
-    if state == "scheduled" and (reveal_at is not None or rules):
-        result["effective_release_state"] = (
-            "released"
-            if (reveal_at is None or reveal_at <= _now_dt()) and conditions_satisfied
-            else "scheduled"
+    now = _now_dt()
+    if state in {"released", "scheduled"}:
+        # A due timestamp does not satisfy other active release conditions.
+        timing_valid = not _normalize(doc.get("reveal_at")) or reveal_at is not None
+        due = reveal_at <= now if reveal_at is not None else bool(rules) or state == "released"
+        ready = timing_valid and due and all(
+            _rule_condition_satisfied(rule, now=now) for rule in rules
         )
+        result["effective_release_state"] = "released" if ready else "scheduled"
     else:
         result["effective_release_state"] = state
     result["asset_access"] = _asset_access(doc)
@@ -658,6 +660,8 @@ def update_vault_item(
     requesting_user_id: str,
     *,
     authorized_project_id: str = "",
+    expected_current_upload_id: str = "",
+    expected_updated_at: str = "",
 ) -> dict[str, Any] | None:
     doc = _find_by_id("vault_items", item_id)
     if not doc:
@@ -720,7 +724,24 @@ def update_vault_item(
             release_state=requested_release_state,
         )
     update_data.update({"release_state": release_state, "reveal_at": reveal_at, "updated_at": _now()})
-    _update_by_id("vault_items", canonical_item_id, update_data)
+    if expected_current_upload_id:
+        # A privacy action from a stale card must not affect a newer version.
+        if _current_item_upload_id(doc) != expected_current_upload_id or (
+            expected_updated_at and _normalize(doc.get("updated_at")) != expected_updated_at
+        ):
+            raise ValueError("Vault file changed. Reload before changing privacy.")
+        guard = {
+            key: doc.get(key)
+            for key in (
+                "_id", "project_id", "owner_user_id", "status", "access_enabled",
+                "owner_account_deleted", "current_upload_id", "upload_id", "updated_at",
+            )
+        }
+        result = _col("vault_items").update_one(guard, {"$set": update_data})
+        if result.matched_count != 1:
+            raise ValueError("Vault file changed. Reload before changing privacy.")
+    else:
+        _update_by_id("vault_items", canonical_item_id, update_data)
     log_vault_audit_event(
         canonical_item_id,
         requesting_user_id,

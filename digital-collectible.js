@@ -65,6 +65,76 @@
     node.style.display = show ? "" : "none";
   }
 
+  async function requestDownload(kind, projectId) {
+    const path = `/projects/${encodeURIComponent(projectId)}/delivery/${kind}`;
+    const options = { method: "GET", redirect: "error", cache: "no-store" };
+    if (kind === "metadata") {
+      const data = await app.apiRequest(path, options);
+      if (data?.project_id !== projectId || typeof data.metadata_uri !== "string" || !data.metadata_uri.trim()) {
+        throw new Error("Invalid metadata response.");
+      }
+      return [new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }), "metadata.json"];
+    }
+
+    // apiRequest decodes non-JSON responses as text. Preserve the original image bytes.
+    const base = app.getApiBaseUrl().replace(/\/$/, "");
+    const token = app.getToken();
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const response = await fetch(`${base}${path}?attachment=true`, {
+      ...options,
+      headers,
+      credentials: "include",
+      signal: window.AbortSignal?.timeout?.(45000),
+    });
+    const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+    const extension = new Map([
+      ["image/svg+xml", "svg"], ["image/png", "png"], ["image/jpeg", "jpg"], ["image/webp", "webp"],
+    ]).get(type);
+    if (response.status !== 200 || !extension) throw new Error("Poster unavailable.");
+    const file = await response.blob();
+    if (!file.size) throw new Error("Empty poster.");
+    // An SVG is an attachment only. Never render the response in this page's origin.
+    return [file.slice(0, file.size, "application/octet-stream"), `poster.${extension}`];
+  }
+
+  function bindDownload(kind, projectId, available) {
+    const button = document.querySelector(`[data-delivery-btn-${kind}]`);
+    if (!button) return;
+    // User resolution and dashboard context can both render the same project.
+    if (available && projectId && button.dataset.deliveryProject === projectId) return;
+    button.dataset.deliveryProject = available && projectId ? projectId : "";
+    button.style.display = available && projectId ? "" : "none";
+    button.onclick = null;
+    if (!available || !projectId) return;
+    const status = document.querySelector("[data-delivery-download-status]");
+    button.onclick = async function download() {
+      if (button.disabled) return;
+      button.disabled = true;
+      if (status) status.textContent = "Preparing download…";
+      try {
+        const [blob, filename] = await requestDownload(kind, projectId);
+        if (button.onclick !== download) return;
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = filename;
+        try {
+          document.body.appendChild(link);
+          link.click();
+          if (status) status.textContent = "Download requested.";
+        } finally {
+          link.remove();
+          window.setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+        }
+      } catch {
+        if (status && button.onclick === download) {
+          status.textContent = "Download unavailable. Check your sign-in and try again.";
+        }
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+
   function show(selector) {
     const node = document.querySelector(selector);
     if (node) node.style.display = "";
@@ -480,7 +550,7 @@
     }
 
     const isMinted = Boolean(d.is_minted);
-    const hasPoster = Boolean(d.has_poster);
+    const hasPoster = isMinted && Boolean(d.has_poster);
     const hasMetadata = Boolean(d.has_metadata);
     const mintEnabled = Boolean(d.mint_enabled);
     const isMintPending = Boolean(d.is_mint_pending);
@@ -549,24 +619,8 @@
     renderPosterPreview(d);
 
     // ── Action buttons ───────────────────────────────────────────────
-    const posterBtnHref = projectId
-      ? `/projects/${encodeURIComponent(projectId)}/delivery/poster`
-      : "";
-    const metadataBtnHref = projectId
-      ? `/projects/${encodeURIComponent(projectId)}/delivery/metadata`
-      : "";
-
-    if (hasPoster) {
-      setLink("[data-delivery-btn-poster]", posterBtnHref, true);
-    } else {
-      hide("[data-delivery-btn-poster]");
-    }
-
-    if (hasMetadata) {
-      setLink("[data-delivery-btn-metadata]", metadataBtnHref, true);
-    } else {
-      hide("[data-delivery-btn-metadata]");
-    }
+    bindDownload("poster", projectId, hasPoster);
+    bindDownload("metadata", projectId, hasMetadata);
 
     const explorerUrl = buildExplorerLink(d);
     if (explorerUrl) {

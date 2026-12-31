@@ -44,6 +44,7 @@
   let pendingVaultUploadIdempotencyKey = "";
   let workspaceRevision = 0;
   let listingRevision = 0;
+  let releaseRefreshTimer;
   const previewObjectUrls = new Map();
 
   function normalizeValue(value) {
@@ -127,6 +128,8 @@
       field.style.display = isScheduled ? "" : "none";
     }
     if (input) input.required = isScheduled;
+    const zone = field?.querySelector("[data-vault-reveal-zone]");
+    if (zone) zone.textContent = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
   }
 
   function applyScheduledRevealEntitlement(canSchedule) {
@@ -135,6 +138,35 @@
     if (option) option.disabled = !canSchedule;
     if (!canSchedule && select?.value === "scheduled") select.value = "released";
     syncReleaseTimingFields();
+  }
+
+  function releaseState(upload) {
+    return normalizeValue(upload.effective_release_state ?? upload.release_state);
+  }
+
+  function scheduledDate(upload) {
+    if (releaseState(upload) !== "scheduled") return null;
+    const raw = String(upload.reveal_at || "").trim();
+    const zoned = /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i;
+    if (!zoned.test(raw)) return null;
+    const day = raw.slice(0, 10);
+    const date = new Date(raw);
+    if (!Number.isFinite(date.getTime()) || !new Date(day).toISOString().startsWith(day)) return null;
+    return date;
+  }
+
+  function uploadReleaseLabel(upload) {
+    // Only the server can evaluate release conditions. The local clock never grants access.
+    const state = releaseState(upload);
+    if (state === "released") return "Released";
+    if (state === "draft") return "Draft";
+    if (state !== "scheduled") return "Timing unavailable";
+    const date = scheduledDate(upload);
+    if (!date) return "Scheduled (time unavailable)";
+    return `Scheduled for ${date.toLocaleString(undefined, {
+      dateStyle: "medium",
+      timeStyle: "long",
+    })}`;
   }
 
   function uploadStatusLabel(upload) {
@@ -230,6 +262,7 @@
   // An old response must not restore a previous household's files or controls.
   function resetVaultListing() {
     listingRevision++;
+    window.clearTimeout(releaseRefreshTimer);
     clearPreviewUrls();
     const dialog = document.querySelector("[data-vault-preview-dialog][open]");
     if (dialog) {
@@ -810,7 +843,7 @@
         const canDownload = permissions.can_download === true;
         const canReplace = permissions.can_replace === true && upload.is_current_version !== false;
         const canDelete = permissions.can_delete === true;
-        const canChangePrivacy = permissions.can_change_privacy === true;
+        const canChangePrivacy = permissions.can_change_privacy === true && upload.is_current_version !== false;
         const contentType = String(upload.content_type || "");
         const isImage = contentType.toLowerCase().startsWith("image/");
         const isPdf = contentType.split(";", 1)[0].trim().toLowerCase() === "application/pdf";
@@ -840,7 +873,7 @@
             <p class="card-copy"><strong>File Type:</strong> ${escapeHtml(upload.asset_type || upload.category || "—")}</p>
             <p class="card-copy"><strong>Privacy:</strong> ${escapeHtml(privacy)}</p>
             <p class="card-copy"><strong>Version:</strong> ${escapeHtml(version)}${upload.is_current_version === false ? " — previous" : " — current"}</p>
-            <p class="card-copy"><strong>Release:</strong> ${escapeHtml(upload.release_state || "available to permitted viewers")}</p>
+            <p class="card-copy"><strong>Release:</strong> <span data-vault-release-id="${escapeHtml(uploadId)}" aria-live="polite">${escapeHtml(uploadReleaseLabel(upload))}</span></p>
             <p class="card-copy"><strong>Content Type:</strong> ${escapeHtml(upload.content_type || "—")}</p>
             <p class="card-copy"><strong>Size:</strong> ${escapeHtml(upload.size_bytes ?? "—")}</p>
             <p class="card-copy"><strong>Uploaded By:</strong> ${escapeHtml(upload.uploaded_by || "—")}</p>
@@ -922,6 +955,59 @@
     loadProtectedImagePreviews();
   }
 
+  async function fetchVaultRows(url) {
+    const payload = await app.apiRequest(url, { method: "GET", cache: "no-store" });
+    if (Array.isArray(payload.items)) return payload.items;
+    return Array.isArray(payload.uploads) ? payload.uploads : [];
+  }
+
+  function scheduleReleaseRefresh(uploads, url, revision) {
+    const now = Date.now();
+    const upcoming = new Map();
+    let due = Infinity;
+    for (const row of uploads) {
+      const time = scheduledDate(row)?.getTime();
+      if (row.is_current_version !== false && time > now) {
+        upcoming.set(String(row.id || row._id), row);
+        due = Math.min(due, time);
+      }
+    }
+    if (!upcoming.size) return;
+
+    // A single timer covers the visible list. Long schedules exceed the browser's timer limit.
+    async function refresh() {
+      if (revision !== listingRevision) return;
+      const remaining = due + 250 - Date.now();
+      if (remaining > 0) {
+        releaseRefreshTimer = window.setTimeout(refresh, Math.min(remaining, 2147483647));
+        return;
+      }
+      let rows;
+      try {
+        rows = await fetchVaultRows(url);
+      } catch {
+        rows = [];
+      }
+      if (revision !== listingRevision) return;
+
+      // Preserve preview URLs, open dialogs and unsaved privacy choices.
+      const byId = new Map(rows.map((row) => [String(row.id || row._id), row]));
+      document.querySelectorAll("[data-vault-release-id]").forEach((label) => {
+        const id = label.dataset.vaultReleaseId;
+        if (!upcoming.has(id)) return;
+        const row = byId.get(id);
+        if (row) {
+          upcoming.set(id, row);
+          label.textContent = uploadReleaseLabel(row);
+        } else if (scheduledDate(upcoming.get(id)).getTime() <= Date.now()) {
+          label.textContent = "Reload files to check release";
+        }
+      });
+      scheduleReleaseRefresh(upcoming.values(), url, revision);
+    }
+    refresh();
+  }
+
   async function loadUploads() {
     const memberSelect = document.querySelector("[data-vault-list-member]");
     const familyStatus = document.querySelector("[data-vault-family-status]");
@@ -937,6 +1023,7 @@
     }
 
     const revision = ++listingRevision;
+    window.clearTimeout(releaseRefreshTimer);
     try {
       setStatus(familyStatus, "Loading vault files...", "info");
 
@@ -947,20 +1034,14 @@
       if (currentVaultScope === "linked_family" && currentFamilyId) {
         query.set("include_linked_families", "true");
       }
-      const payload = await app.apiRequest(`${endpoint}?${query.toString()}`, { method: "GET" });
+      const url = `${endpoint}?${query.toString()}`;
+      const records = await fetchVaultRows(url);
       if (revision !== listingRevision) return;
-      const records = Array.isArray(payload.items)
-        ? payload.items
-        : Array.isArray(payload.uploads)
-          ? payload.uploads
-          : [];
-      renderUploads(
-        memberId
-          ? records.filter(function (upload) {
-              return String(upload.member_id || "") === memberId;
-            })
-          : records,
-      );
+      const visible = memberId
+        ? records.filter((upload) => String(upload.member_id || "") === memberId)
+        : records;
+      renderUploads(visible);
+      scheduleReleaseRefresh(visible, url, revision);
       setStatus(familyStatus, "Vault files loaded successfully.", "success");
     } catch (error) {
       if (revision !== listingRevision) return;

@@ -116,26 +116,12 @@
 
               <!-- Primary download / access actions -->
               <div class="inline-actions delivery-action-row" data-delivery-actions>
-                <a
-                  class="btn btn-primary"
-                  href="/digital-collectible.html"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  data-delivery-btn-poster
-                  style="display: none"
-                >
+                <button type="button" class="btn btn-primary" data-delivery-btn-poster style="display:none">
                   Download Poster
-                </a>
-                <a
-                  class="btn btn-secondary"
-                  href="/digital-collectible.html"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  data-delivery-btn-metadata
-                  style="display: none"
-                >
+                </button>
+                <button type="button" class="btn btn-secondary" data-delivery-btn-metadata style="display:none">
                   Download Metadata JSON
-                </a>
+                </button>
                 <a
                   class="btn btn-secondary"
                   href="/digital-collectible.html"
@@ -151,6 +137,7 @@
                   collectible is ready for delivery.
                 </p>
               </div>
+              <div class="card-copy" role="status" data-delivery-download-status></div>
             </div>
 
             <!-- Order & Entitlement Details -->
@@ -326,6 +313,6 @@
 
     <script src="app.js?v=20260914-upload-auth"></script>
     <script src="auth.js?v=20260914-upload-auth"></script>
-    <script src="digital-collectible.js?v=20260414-2"></script>
+    <script src="digital-collectible.js?v=20261230-downloads"></script>
   </body>
 </html>
