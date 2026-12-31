@@ -13,6 +13,7 @@ from app.database import get_database
 from app.dependencies.auth import get_current_user
 from app.services.mint_record_service import build_mint_status
 from app.services.order_service import get_orders_for_user
+from app.services.poster_asset_service import render_v1_cover
 from app.services.project_entitlement_service import get_project_entitlement
 from app.services.public_manifest_service import get_public_manifest_for_mint_record
 from app.services.r2_storage_service import read_minted_poster
@@ -263,6 +264,38 @@ def get_digital_collectible_delivery(
     }
 
 
+def _generated_cover(
+    *, manifest: dict[str, Any], latest: dict[str, Any], token: str, filename: str,
+) -> bytes | None:
+    """Only reproduce approved, versioned SVG templates. Photos always use storage."""
+    if not filename.endswith(".svg") or manifest.get("schema_version") != "tol-nft-1.0":
+        return None
+    data = manifest.get("payload")
+    spec = data.get("tol") if isinstance(data, dict) else None
+    if not isinstance(spec, dict):
+        raise HTTPException(status_code=404, detail="Poster not available.")
+    version = manifest.get("version_number")
+    style = spec.get("poster_style")
+    if (
+        spec.get("schema_version") != manifest["schema_version"]
+        or data.get("image") != manifest["poster_image_uri_public"]
+        or style not in ("abstract_cover", "symbolic_cover")
+        or type(version) is not int or version < 1
+        or type(spec.get("version_number")) is not int or spec["version_number"] != version
+        or type(latest.get("version_number")) is not int or latest["version_number"] != version
+        or not re.fullmatch(r"TOL-[0-9]{4}-[A-Z0-9]{6}-V[0-9]{2,}", token)
+        or not token.endswith(f"-{manifest['project_id'][-6:].upper()}-V{version:02d}")
+        or filename != f"{token}-{style.replace('_', '-')}.svg"
+    ):
+        raise HTTPException(status_code=404, detail="Poster not available.")
+    cover = render_v1_cover(
+        style=style, version_number=version, public_token_id=token,
+    ).encode("utf-8")
+    if not cover or len(cover) > settings.upload_max_image_bytes:
+        raise HTTPException(status_code=503, detail="Poster temporarily unavailable.")
+    return cover
+
+
 @router.get("/projects/{project_id}/delivery/poster")
 def download_delivery_poster(
     project_id: str,
@@ -316,10 +349,14 @@ def download_delivery_poster(
         or manifest.get("poster_image_uri_public") != poster_url
     ):
         raise HTTPException(status_code=404, detail="Poster not available.")
-    try:
-        payload, content_type = read_minted_poster(token=token, filename=filename)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail="Poster temporarily unavailable.") from exc
+    payload = _generated_cover(manifest=manifest, latest=latest, token=token, filename=filename)
+    if payload is not None:
+        content_type = "image/svg+xml"
+    else:
+        try:
+            payload, content_type = read_minted_poster(token=token, filename=filename)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Poster temporarily unavailable.") from exc
     return Response(
         content=payload,
         media_type=content_type,
